@@ -83,6 +83,54 @@
         </button>
       </form>
 
+      <div id="unlock-flow" class="unlock-flow hidden">
+        <div class="lock-badge">🔒 vault locked · 5 failed attempts</div>
+
+        <form id="unlock-email-form" autocomplete="on" novalidate>
+          <p class="unlock-desc">enter the owner email to verify and reset the login limit.</p>
+          <div class="field">
+            <label for="unlock-email">owner email</label>
+            <div class="input-wrap">
+              <input type="email" id="unlock-email" name="email"
+                placeholder="owner@example.com"
+                autocomplete="email" autocapitalize="off"
+                autocorrect="off" spellcheck="false"
+                aria-label="Owner email" required>
+            </div>
+          </div>
+
+          <button type="submit" class="btn-primary cursor-magnetic" id="unlock-send-btn">
+            <span class="btn-text">send verification code</span>
+            <svg class="btn-arrow" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            <span class="btn-spinner hidden" aria-hidden="true"></span>
+          </button>
+        </form>
+
+        <form id="unlock-otp-form" class="hidden" autocomplete="off" novalidate>
+          <p id="unlock-info" class="unlock-info"></p>
+          <div class="field">
+            <label for="unlock-otp">6-digit code</label>
+            <div class="input-wrap">
+              <input type="text" id="unlock-otp" name="otp" class="otp-input"
+                inputmode="numeric" pattern="[0-9]*" maxlength="6"
+                placeholder="000000" autocomplete="one-time-code"
+                aria-label="Verification code" required>
+            </div>
+          </div>
+
+          <button type="submit" class="btn-primary cursor-magnetic" id="unlock-verify-btn">
+            <span class="btn-text">verify &amp; reset limit</span>
+            <svg class="btn-arrow" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            <span class="btn-spinner hidden" aria-hidden="true"></span>
+          </button>
+
+          <div class="unlock-actions">
+            <button type="button" id="unlock-change-email" class="unlock-link cursor-magnetic">change email</button>
+            <button type="button" id="unlock-resend-btn" class="unlock-link cursor-magnetic">resend code</button>
+          </div>
+        </form>
+      </div>
+
       <div id="login-error" class="error" role="alert" aria-live="polite"></div>
     </div>
 

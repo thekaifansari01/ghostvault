@@ -15,6 +15,16 @@ const loginBtn = $('login-btn');
 const logoutBtn = $('logout-btn');
 const pwToggle = $('pw-toggle');
 const passwordInput = $('password');
+const unlockFlow = $('unlock-flow');
+const unlockEmailForm = $('unlock-email-form');
+const unlockEmailInput = $('unlock-email');
+const unlockSendBtn = $('unlock-send-btn');
+const unlockOtpForm = $('unlock-otp-form');
+const unlockOtpInput = $('unlock-otp');
+const unlockVerifyBtn = $('unlock-verify-btn');
+const unlockInfo = $('unlock-info');
+const unlockChangeEmail = $('unlock-change-email');
+const unlockResendBtn = $('unlock-resend-btn');
 const themeBtn = $('theme-btn');
 const soundBtn = $('sound-btn');
 
@@ -97,6 +107,10 @@ const state = {
   muted: false,
   cpActiveIndex: 0,
   cpMatches: [],
+  locked: false,
+  unlockEmail: '',
+  resendCooldown: 0,
+  resendTimer: null,
 };
 
 const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
@@ -463,22 +477,85 @@ window.addEventListener('online', updateNetworkStatus);
 window.addEventListener('offline', updateNetworkStatus);
 updateNetworkStatus();
 
-function setLoginLoading(loading) {
-  const btnText = loginBtn.querySelector('.btn-text');
-  const btnArrow = loginBtn.querySelector('.btn-arrow');
-  const btnSpinner = loginBtn.querySelector('.btn-spinner');
+function setButtonLoading(btn, loading, idleText, busyText) {
+  const btnText = btn.querySelector('.btn-text');
+  const btnArrow = btn.querySelector('.btn-arrow');
+  const btnSpinner = btn.querySelector('.btn-spinner');
 
   if (loading) {
-    btnText.textContent = 'entering…';
+    btnText.textContent = busyText;
     btnArrow.classList.add('hidden');
     btnSpinner.classList.remove('hidden');
-    loginBtn.disabled = true;
+    btn.disabled = true;
   } else {
-    btnText.textContent = 'enter vault';
+    btnText.textContent = idleText;
     btnArrow.classList.remove('hidden');
     btnSpinner.classList.add('hidden');
-    loginBtn.disabled = false;
+    btn.disabled = false;
   }
+}
+
+function stopResendTimer() {
+  if (state.resendTimer) {
+    clearInterval(state.resendTimer);
+    state.resendTimer = null;
+  }
+  state.resendCooldown = 0;
+  if (unlockResendBtn) {
+    unlockResendBtn.disabled = false;
+    unlockResendBtn.textContent = 'resend code';
+  }
+}
+
+function startResendCooldown(seconds = 60) {
+  stopResendTimer();
+  state.resendCooldown = seconds;
+  unlockResendBtn.disabled = true;
+  unlockResendBtn.textContent = `resend in ${state.resendCooldown}s`;
+  state.resendTimer = setInterval(() => {
+    state.resendCooldown--;
+    if (state.resendCooldown <= 0) {
+      stopResendTimer();
+    } else {
+      unlockResendBtn.textContent = `resend in ${state.resendCooldown}s`;
+    }
+  }, 1000);
+}
+
+function enterLockMode(message = '') {
+  state.locked = true;
+  loginForm.classList.add('hidden');
+  unlockFlow.classList.remove('hidden');
+  unlockEmailForm.classList.remove('hidden');
+  unlockOtpForm.classList.add('hidden');
+  loginError.textContent = message;
+  setTimeout(() => unlockEmailInput.focus(), 80);
+}
+
+function exitLockMode(toastMsg = '') {
+  state.locked = false;
+  state.unlockEmail = '';
+  stopResendTimer();
+  unlockEmailForm.reset();
+  unlockOtpForm.reset();
+  unlockInfo.textContent = '';
+  unlockFlow.classList.add('hidden');
+  loginForm.classList.remove('hidden');
+  loginError.textContent = '';
+  if (toastMsg) showToast(toastMsg, 'success');
+  setTimeout(() => $('username').focus(), 80);
+}
+
+async function checkLockStatus() {
+  if (!navigator.onLine) return;
+  try {
+    const res = await fetch(`${API}/auth/lock-status`);
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    if (data && data.locked) {
+      enterLockMode('');
+    }
+  } catch (_) {}
 }
 
 loginForm.addEventListener('submit', async (e) => {
@@ -499,7 +576,7 @@ loginForm.addEventListener('submit', async (e) => {
     return;
   }
 
-  setLoginLoading(true);
+  setButtonLoading(loginBtn, true, 'enter vault', 'entering…');
   playSound('click');
 
   try {
@@ -508,6 +585,13 @@ loginForm.addEventListener('submit', async (e) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
     });
+
+    if (res.status === 423) {
+      enterLockMode('');
+      showToast('vault locked — verify owner email', 'warning');
+      playSound('delete');
+      return;
+    }
 
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -533,7 +617,150 @@ loginForm.addEventListener('submit', async (e) => {
     loginError.textContent = err.message || 'Login failed';
     playSound('delete');
   } finally {
-    setLoginLoading(false);
+    setButtonLoading(loginBtn, false, 'enter vault', 'entering…');
+  }
+});
+
+unlockEmailForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (unlockSendBtn.disabled) return;
+
+  loginError.textContent = '';
+  const email = unlockEmailInput.value.trim();
+
+  if (!email || !email.includes('@')) {
+    loginError.textContent = 'enter a valid email address';
+    playSound('delete');
+    return;
+  }
+  if (!navigator.onLine) {
+    loginError.textContent = "you're offline — try again when connected";
+    return;
+  }
+
+  setButtonLoading(unlockSendBtn, true, 'send verification code', 'checking…');
+  playSound('click');
+
+  try {
+    const res = await fetch(`${API}/auth/request-unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || 'Request failed');
+    }
+
+    if (data.status === 'unlocked') {
+      exitLockMode('vault is already unlocked');
+      return;
+    }
+
+    state.unlockEmail = email;
+    unlockInfo.textContent = data.message || 'If this email matches the vault owner, a verification code has been sent.';
+    unlockEmailForm.classList.add('hidden');
+    unlockOtpForm.classList.remove('hidden');
+    unlockOtpInput.value = '';
+    startResendCooldown(60);
+    playSound('pop');
+    setTimeout(() => unlockOtpInput.focus(), 80);
+  } catch (err) {
+    loginError.textContent = err.message || 'Could not process request';
+    playSound('delete');
+  } finally {
+    setButtonLoading(unlockSendBtn, false, 'send verification code', 'checking…');
+  }
+});
+
+unlockOtpInput.addEventListener('input', () => {
+  unlockOtpInput.value = unlockOtpInput.value.replace(/\D/g, '').slice(0, 6);
+});
+
+unlockOtpForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (unlockVerifyBtn.disabled) return;
+
+  loginError.textContent = '';
+  const code = unlockOtpInput.value.replace(/\D/g, '');
+
+  if (code.length !== 6) {
+    loginError.textContent = 'enter the 6-digit verification code';
+    playSound('delete');
+    return;
+  }
+  if (!navigator.onLine) {
+    loginError.textContent = "you're offline — try again when connected";
+    return;
+  }
+
+  setButtonLoading(unlockVerifyBtn, true, 'verify & reset limit', 'verifying…');
+  playSound('click');
+
+  try {
+    const res = await fetch(`${API}/auth/verify-unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || 'Invalid or expired code');
+    }
+
+    playSound('success');
+    exitLockMode('login limit reset — you can sign in now');
+  } catch (err) {
+    loginError.textContent = err.message || 'Verification failed';
+    playSound('delete');
+  } finally {
+    setButtonLoading(unlockVerifyBtn, false, 'verify & reset limit', 'verifying…');
+  }
+});
+
+unlockChangeEmail.addEventListener('click', () => {
+  loginError.textContent = '';
+  unlockOtpForm.classList.add('hidden');
+  unlockEmailForm.classList.remove('hidden');
+  playSound('pop');
+  setTimeout(() => unlockEmailInput.focus(), 60);
+});
+
+unlockResendBtn.addEventListener('click', async () => {
+  if (state.resendCooldown > 0 || !state.unlockEmail) return;
+  if (!navigator.onLine) {
+    loginError.textContent = "you're offline — try again when connected";
+    return;
+  }
+
+  loginError.textContent = '';
+  unlockResendBtn.disabled = true;
+  unlockResendBtn.textContent = 'sending…';
+
+  try {
+    const res = await fetch(`${API}/auth/request-unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: state.unlockEmail }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || 'Request failed');
+    }
+    if (data.status === 'unlocked') {
+      exitLockMode('vault is already unlocked');
+      return;
+    }
+    unlockInfo.textContent = data.message || 'If this email matches the vault owner, a verification code has been sent.';
+    startResendCooldown(60);
+    playSound('pop');
+  } catch (err) {
+    loginError.textContent = err.message || 'Could not resend code';
+    unlockResendBtn.disabled = false;
+    unlockResendBtn.textContent = 'resend code';
+    playSound('delete');
   }
 });
 
@@ -1917,7 +2144,10 @@ window.addEventListener('DOMContentLoaded', () => {
 
   const u = $('username');
   if (u && !loginView.classList.contains('hidden')) {
-    setTimeout(() => u.focus(), 200);
+    checkLockStatus();
+    setTimeout(() => {
+      if (!state.locked) u.focus();
+    }, 200);
   }
 });
 
