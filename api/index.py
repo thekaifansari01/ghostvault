@@ -55,6 +55,13 @@ OWNER_EMAIL = os.environ["OWNER_EMAIL"].strip().lower()
 RESEND_API_KEY = os.environ["RESEND_API_KEY"].strip()
 MAIL_FROM = os.environ.get("MAIL_FROM", "GhostVault <onboarding@resend.dev>").strip()
 
+raw_origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
+CORS_ORIGINS = (
+    ["*"]
+    if not raw_origins or raw_origins == "*"
+    else [o.strip().rstrip("/") for o in raw_origins.split(",") if o.strip()]
+)
+
 raw_endpoint = os.environ["B2_ENDPOINT"].strip().rstrip("/")
 B2_ENDPOINT = raw_endpoint if raw_endpoint.startswith("http") else f"https://{raw_endpoint}"
 B2_KEY_ID = os.environ["B2_KEY_ID"]
@@ -68,13 +75,25 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_MINUTES = 15
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
+PARTIAL_TEXT_BYTES = 512 * 1024
+SNIFF_BYTES = 8192
 PRESIGN_EXPIRY_SECONDS = 300
+MAX_BATCH_UPLOAD = 50
+MAX_BATCH_DOWNLOAD = 100
+MAX_BATCH_MUTATE = 100
+SHARE_TTL_OPTIONS = {600, 3600, 86400}
 
 AUTH_STATE_KEY = ".ghostvault_auth_state.json"
+TRASH_PREFIX = ".trash/"
+FOLDER_MARKER = ".gvkeep"
+TRASH_RETENTION_SECONDS = 7 * 86400
+
 MAX_LOGIN_ATTEMPTS = 5
 OTP_EXPIRY_SECONDS = 600
 OTP_RESEND_COOLDOWN_SECONDS = 60
 OTP_MAX_ATTEMPTS = 5
+
+UUID_PREFIX_RE = re.compile(r"^[0-9a-f]{8}_(.+)$")
 
 BLOCKED_EXTENSIONS = {
     "exe", "bat", "cmd", "com", "msi", "dll", "scr", "vbs", "vbe",
@@ -83,14 +102,22 @@ BLOCKED_EXTENSIONS = {
 }
 
 TEXT_EXTENSIONS = {
-    "txt", "md", "markdown", "py", "js", "mjs", "cjs", "ts", "jsx", "tsx",
+    "txt", "md", "markdown", "mdx", "py", "js", "mjs", "cjs", "ts", "jsx", "tsx",
     "html", "htm", "xhtml", "svg", "css", "scss", "sass", "less",
-    "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "env",
-    "csv", "log", "sh", "bash", "zsh", "fish", "sql", "go", "rs", "java",
+    "json", "jsonl", "ndjson", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "env",
+    "csv", "tsv", "log", "sh", "bash", "zsh", "fish", "sql", "go", "rs", "java",
     "c", "cpp", "cc", "cxx", "h", "hpp", "cs", "rb", "php", "swift",
-    "kt", "dart", "r", "lua", "pl", "vim", "dockerfile", "makefile",
-    "gitignore", "vue", "svelte",
+    "kt", "kts", "dart", "r", "lua", "pl", "vim", "dockerfile", "makefile",
+    "gitignore", "dockerignore", "editorconfig", "vue", "svelte", "astro",
+    "prisma", "graphql", "gql", "proto", "tf", "hcl", "nix", "zig", "diff",
+    "patch", "srt", "vtt", "ass", "properties", "gradle", "cmake", "lock",
 }
+
+MEDIA_IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "ico", "avif", "heic"}
+MEDIA_VIDEO_EXTENSIONS = {"mp4", "webm", "mov", "ogv", "m4v", "mkv"}
+MEDIA_AUDIO_EXTENSIONS = {"mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"}
+OFFICE_PREVIEW_EXTENSIONS = {"docx", "xlsx", "xls"}
+ARCHIVE_PREVIEW_EXTENSIONS = {"zip"}
 
 s3 = boto3.client(
     "s3",
@@ -112,9 +139,9 @@ app = FastAPI(title="GhostVault")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -132,8 +159,10 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "script-src 'self' https://cdnjs.cloudflare.com; "
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "font-src 'self' https://fonts.gstatic.com; "
-            "connect-src 'self' https:; "
-            "frame-src https: data: blob:;"
+            "connect-src 'self' https: blob:; "
+            "frame-src https: data: blob:; "
+            "object-src 'none'; "
+            "base-uri 'self';"
         )
         return response
 
@@ -243,9 +272,200 @@ def send_unlock_otp_email(to_email: str, code: str):
         raise HTTPException(status_code=503, detail="Unable to send verification email right now.")
 
 
-def ensure_not_internal_key(key: str):
-    if key == AUTH_STATE_KEY:
+def is_protected_key(key: str) -> bool:
+    if not key:
+        return True
+    if key == AUTH_STATE_KEY or key == ".trash" or key.startswith(TRASH_PREFIX):
+        return True
+    leaf = key.rsplit("/", 1)[-1]
+    return leaf == FOLDER_MARKER
+
+
+def ensure_active_file_key(key: str):
+    if is_protected_key(key) or ".." in key.split("/") or "\x00" in key:
         raise HTTPException(status_code=404, detail="File not found")
+
+
+def sanitize_folder_path(folder: str) -> str:
+    cleaned = (folder or "").replace("\\", "/").strip().strip("/")
+    if not cleaned:
+        return ""
+    parts = cleaned.split("/")
+    if len(parts) > 15:
+        raise HTTPException(status_code=400, detail="Folder nesting too deep")
+    safe_parts = []
+    for part in parts:
+        seg = part.replace("\x00", "").strip()
+        if not seg or seg in (".", "..", ".trash", AUTH_STATE_KEY, FOLDER_MARKER):
+            raise HTTPException(status_code=400, detail="Invalid folder path")
+        if len(seg) > 120:
+            raise HTTPException(status_code=400, detail="Folder name too long")
+        safe_parts.append(seg)
+    result = "/".join(safe_parts)
+    if len(result) > 500:
+        raise HTTPException(status_code=400, detail="Folder path too long")
+    return result
+
+
+def sanitize_filename(name: str) -> str:
+    safe = os.path.basename((name or "").replace("\\", "/")).replace("/", "_").replace("\x00", "").strip()
+    if not safe or safe in (".", "..", AUTH_STATE_KEY, FOLDER_MARKER, ".trash"):
+        raise HTTPException(status_code=400, detail="Invalid file name")
+    if len(safe) > 200:
+        raise HTTPException(status_code=400, detail="File name too long")
+    return safe
+
+
+def check_file_extension(filename: str):
+    base = filename[:-6] if filename.lower().endswith(".gvenc") else filename
+    for candidate in (filename, base):
+        if "." not in candidate:
+            continue
+        ext = candidate.rsplit(".", 1)[-1].lower()
+        if ext in BLOCKED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File type '.{ext}' is not allowed for security reasons.",
+            )
+
+
+def split_key_path(key: str):
+    if "/" in key:
+        folder, leaf = key.rsplit("/", 1)
+        return folder, leaf
+    return "", key
+
+
+def extract_display_name(key: str) -> str:
+    _, leaf = split_key_path(key)
+    match = UUID_PREFIX_RE.match(leaf)
+    return match.group(1) if match else leaf
+
+
+def extract_extension(filename: str) -> str:
+    if "." not in filename:
+        return ""
+    return filename.rsplit(".", 1)[-1].lower()
+
+
+def build_content_disposition(filename: str, inline: bool = False) -> str:
+    mode = "inline" if inline else "attachment"
+    ascii_name = "".join(
+        c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in filename
+    ).strip() or "file"
+    utf8_name = quote(filename, safe="")
+    return f'{mode}; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}'
+
+
+def head_object_or_404(key: str):
+    ensure_active_file_key(key)
+    try:
+        return s3.head_object(Bucket=B2_BUCKET_NAME, Key=key)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            raise HTTPException(status_code=404, detail="File not found")
+        raise HTTPException(status_code=503, detail="Storage service error")
+    except BotoCoreError:
+        raise HTTPException(status_code=503, detail="Storage service unreachable")
+
+
+def object_exists(key: str) -> bool:
+    try:
+        s3.head_object(Bucket=B2_BUCKET_NAME, Key=key)
+        return True
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise HTTPException(status_code=503, detail="Storage service error")
+    except BotoCoreError:
+        raise HTTPException(status_code=503, detail="Storage service unreachable")
+
+
+def resolve_content_type(key: str, stored_type: str) -> str:
+    ct = (stored_type or "").split(";")[0].strip().lower()
+    if ct and ct != "application/octet-stream":
+        return ct
+    guessed, _ = mimetypes.guess_type(extract_display_name(key))
+    return guessed or "application/octet-stream"
+
+
+def guess_content_type_for_name(filename: str, fallback: str = "application/octet-stream") -> str:
+    if filename.lower().endswith(".gvenc"):
+        return "application/octet-stream"
+    guessed, _ = mimetypes.guess_type(filename)
+    if guessed:
+        return guessed
+    ext = extract_extension(filename)
+    if ext in TEXT_EXTENSIONS:
+        return "text/plain; charset=utf-8"
+    return fallback or "application/octet-stream"
+
+
+def is_probably_text(sample: bytes) -> bool:
+    if not sample:
+        return True
+    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    if b"\x00" in sample:
+        return False
+    text = None
+    for cut in range(0, min(4, len(sample))):
+        try:
+            text = sample[: len(sample) - cut].decode("utf-8")
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        return False
+    if not text:
+        return True
+    bad = sum(1 for ch in text if ord(ch) < 32 and ch not in ("\n", "\r", "\t", "\f", "\b"))
+    return (bad / len(text)) <= 0.05
+
+
+def decode_text_bytes(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def delete_keys_in_chunks(keys: List[str]):
+    unique = [k for k in dict.fromkeys(keys) if k and k != AUTH_STATE_KEY]
+    for i in range(0, len(unique), 1000):
+        chunk = unique[i : i + 1000]
+        s3.delete_objects(
+            Bucket=B2_BUCKET_NAME,
+            Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True},
+        )
+
+
+def parse_trash_key(trash_key: str):
+    if not trash_key or not trash_key.startswith(TRASH_PREFIX):
+        return None
+    rest = trash_key[len(TRASH_PREFIX) :]
+    if "/" not in rest:
+        return None
+    ts_part, orig_key = rest.split("/", 1)
+    if not ts_part.isdigit() or not orig_key or orig_key == AUTH_STATE_KEY:
+        return None
+    return int(ts_part), orig_key
+
+
+def add_folder_ancestors(folder_set: set, folder_path: str):
+    if not folder_path:
+        return
+    parts = folder_path.split("/")
+    acc = []
+    for seg in parts:
+        if not seg:
+            continue
+        acc.append(seg)
+        folder_set.add("/".join(acc))
 
 
 class LoginRequest(BaseModel):
@@ -265,6 +485,22 @@ class UploadUrlRequest(BaseModel):
     filename: str
     size: int
     content_type: str = "application/octet-stream"
+    folder: str = ""
+
+
+class BatchUploadUrlRequest(BaseModel):
+    items: List[UploadUrlRequest]
+
+
+class OverwriteUrlRequest(BaseModel):
+    key: str
+    size: int
+    content_type: str = "text/plain; charset=utf-8"
+
+
+class BatchDownloadRequest(BaseModel):
+    keys: List[str]
+    inline: bool = False
 
 
 class RenameRequest(BaseModel):
@@ -272,8 +508,36 @@ class RenameRequest(BaseModel):
     new_name: str
 
 
+class FolderPathRequest(BaseModel):
+    path: str
+
+
+class FolderRenameRequest(BaseModel):
+    old_path: str
+    new_path: str
+
+
+class MoveRequest(BaseModel):
+    keys: List[str]
+    target_folder: str = ""
+
+
 class BulkDeleteRequest(BaseModel):
     keys: List[str]
+
+
+class TrashRestoreRequest(BaseModel):
+    trash_keys: List[str]
+
+
+class TrashDeleteRequest(BaseModel):
+    trash_keys: List[str] = []
+    empty_all: bool = False
+
+
+class ShareRequest(BaseModel):
+    key: str
+    expires_in: int = 3600
 
 
 def create_token(username: str) -> str:
@@ -299,73 +563,44 @@ def verify_token(authorization: str = Header(None)) -> str:
     return payload["sub"]
 
 
-def check_file_extension(filename: str):
-    if "." not in filename:
-        return
-    ext = filename.rsplit(".", 1)[-1].lower()
-    if ext in BLOCKED_EXTENSIONS:
+def build_presigned_upload(req: UploadUrlRequest) -> dict:
+    folder = sanitize_folder_path(req.folder)
+    safe_name = sanitize_filename(req.filename or "unnamed")
+    check_file_extension(safe_name)
+
+    if req.size <= 0:
+        raise HTTPException(status_code=400, detail=f"Empty file not allowed: {safe_name}")
+    if req.size > MAX_UPLOAD_BYTES:
         raise HTTPException(
-            status_code=400,
-            detail=f"File type '.{ext}' is not allowed for security reasons.",
+            status_code=413,
+            detail=f"File too large. Maximum {MAX_UPLOAD_BYTES // (1024 * 1024)} MB allowed.",
         )
 
+    leaf = f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    key = f"{folder}/{leaf}" if folder else leaf
+    content_type = (req.content_type or "").strip() or guess_content_type_for_name(safe_name)
 
-def sanitize_filename(name: str) -> str:
-    safe = os.path.basename(name).replace("/", "_").replace("\\", "_").replace("\x00", "").strip()
-    if not safe:
-        raise HTTPException(status_code=400, detail="Invalid file name")
-    if len(safe) > 200:
-        raise HTTPException(status_code=400, detail="File name too long")
-    return safe
-
-
-def extract_display_name(key: str) -> str:
-    idx = key.find("_")
-    return key[idx + 1:] if idx > 0 else key
-
-
-def build_content_disposition(filename: str, inline: bool = False) -> str:
-    mode = "inline" if inline else "attachment"
-    ascii_name = "".join(
-        c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in filename
-    ).strip() or "file"
-    utf8_name = quote(filename, safe="")
-    return f'{mode}; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}'
-
-
-def head_object_or_404(key: str):
-    ensure_not_internal_key(key)
     try:
-        return s3.head_object(Bucket=B2_BUCKET_NAME, Key=key)
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "")
-        if code in ("404", "NoSuchKey", "NotFound"):
-            raise HTTPException(status_code=404, detail="File not found")
-        raise HTTPException(status_code=503, detail="Storage service error")
-    except BotoCoreError:
-        raise HTTPException(status_code=503, detail="Storage service unreachable")
+        url = s3.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": B2_BUCKET_NAME,
+                "Key": key,
+                "ContentType": content_type,
+                "ContentLength": req.size,
+            },
+            ExpiresIn=PRESIGN_EXPIRY_SECONDS,
+        )
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to generate upload URL")
 
-
-def object_exists(key: str) -> bool:
-    ensure_not_internal_key(key)
-    try:
-        s3.head_object(Bucket=B2_BUCKET_NAME, Key=key)
-        return True
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "")
-        if code in ("404", "NoSuchKey", "NotFound"):
-            return False
-        raise HTTPException(status_code=503, detail="Storage service error")
-    except BotoCoreError:
-        raise HTTPException(status_code=503, detail="Storage service unreachable")
-
-
-def resolve_content_type(key: str, stored_type: str) -> str:
-    ct = (stored_type or "").split(";")[0].strip().lower()
-    if ct and ct != "application/octet-stream":
-        return ct
-    guessed, _ = mimetypes.guess_type(extract_display_name(key))
-    return guessed or "application/octet-stream"
+    return {
+        "url": url,
+        "key": key,
+        "content_type": content_type,
+        "filename": safe_name,
+        "folder": folder,
+    }
 
 
 @app.get("/api/health")
@@ -506,40 +741,111 @@ def login(req: LoginRequest, request: Request):
     return {"token": create_token(req.username), "expires_in": JWT_EXPIRY_MINUTES * 60}
 
 
+@app.post("/api/auth/refresh")
+def refresh_token(request: Request, user: str = Depends(verify_token)):
+    rate_limit("refresh", user, max_requests=120, window_seconds=3600)
+    return {"token": create_token(user), "expires_in": JWT_EXPIRY_MINUTES * 60}
+
+
 @app.get("/api/list-files")
 def list_files(request: Request, user: str = Depends(verify_token)):
     rate_limit("list", user, max_requests=180, window_seconds=3600)
 
     files = []
+    folders = set()
+    trash = []
+    expired_trash_keys = []
     total_size = 0
+    trash_size = 0
+    now = int(time.time())
+
     try:
         paginator = s3.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=B2_BUCKET_NAME):
             for obj in page.get("Contents", []):
-                if obj["Key"] == AUTH_STATE_KEY:
+                key = obj["Key"]
+                if key == AUTH_STATE_KEY:
                     continue
+
                 size = int(obj.get("Size", 0))
-                total_size += size
                 lm = obj.get("LastModified")
                 lm_iso = lm.astimezone(timezone.utc).isoformat() if lm else ""
+
+                if key.startswith(TRASH_PREFIX):
+                    parsed = parse_trash_key(key)
+                    if not parsed:
+                        continue
+                    deleted_at, original_key = parsed
+                    if now - deleted_at >= TRASH_RETENTION_SECONDS:
+                        expired_trash_keys.append(key)
+                        continue
+                    trash_size += size
+                    trash.append({
+                        "trash_key": key,
+                        "original_key": original_key,
+                        "deleted_at": deleted_at,
+                        "expires_at": deleted_at + TRASH_RETENTION_SECONDS,
+                        "size": size,
+                        "last_modified": lm_iso,
+                    })
+                    continue
+
+                folder, leaf = split_key_path(key)
+                add_folder_ancestors(folders, folder)
+                if leaf == FOLDER_MARKER:
+                    continue
+
+                total_size += size
                 files.append({
-                    "key": obj["Key"],
+                    "key": key,
                     "size": size,
                     "last_modified": lm_iso,
                 })
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Failed to list files")
 
+    if expired_trash_keys:
+        try:
+            delete_keys_in_chunks(expired_trash_keys)
+        except (ClientError, BotoCoreError):
+            pass
+
     files.sort(key=lambda x: x["last_modified"], reverse=True)
-    return {"files": files, "total_size": total_size, "count": len(files)}
+    trash.sort(key=lambda x: x["deleted_at"], reverse=True)
+
+    return {
+        "files": files,
+        "folders": sorted(folders),
+        "trash": trash,
+        "total_size": total_size,
+        "trash_size": trash_size,
+        "count": len(files),
+        "trash_count": len(trash),
+    }
 
 
 @app.post("/api/upload-url")
 def create_upload_url(req: UploadUrlRequest, request: Request, user: str = Depends(verify_token)):
-    rate_limit("upload", user, max_requests=60, window_seconds=3600)
+    rate_limit("upload", user, max_requests=120, window_seconds=3600)
+    return build_presigned_upload(req)
 
-    safe_name = sanitize_filename(req.filename or "unnamed")
-    check_file_extension(safe_name)
+
+@app.post("/api/upload-urls-batch")
+def create_upload_urls_batch(req: BatchUploadUrlRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("upload_batch", user, max_requests=80, window_seconds=3600)
+    if not req.items:
+        raise HTTPException(status_code=400, detail="No files provided")
+    if len(req.items) > MAX_BATCH_UPLOAD:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_UPLOAD} files per batch")
+
+    results = [build_presigned_upload(item) for item in req.items]
+    return {"items": results}
+
+
+@app.post("/api/overwrite-url")
+def create_overwrite_url(req: OverwriteUrlRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("upload", user, max_requests=120, window_seconds=3600)
+    head_object_or_404(req.key)
 
     if req.size <= 0:
         raise HTTPException(status_code=400, detail="Empty file not allowed.")
@@ -549,29 +855,29 @@ def create_upload_url(req: UploadUrlRequest, request: Request, user: str = Depen
             detail=f"File too large. Maximum {MAX_UPLOAD_BYTES // (1024 * 1024)} MB allowed.",
         )
 
-    key = f"{uuid.uuid4().hex[:8]}_{safe_name}"
-    guessed, _ = mimetypes.guess_type(safe_name)
-    content_type = (req.content_type or "").strip() or guessed or "application/octet-stream"
+    disp_name = extract_display_name(req.key)
+    content_type = (req.content_type or "").strip() or guess_content_type_for_name(disp_name)
 
     try:
         url = s3.generate_presigned_url(
             "put_object",
             Params={
                 "Bucket": B2_BUCKET_NAME,
-                "Key": key,
+                "Key": req.key,
                 "ContentType": content_type,
+                "ContentLength": req.size,
             },
             ExpiresIn=PRESIGN_EXPIRY_SECONDS,
         )
     except (ClientError, BotoCoreError):
-        raise HTTPException(status_code=503, detail="Failed to generate upload URL")
+        raise HTTPException(status_code=503, detail="Failed to generate save URL")
 
-    return {"url": url, "key": key, "content_type": content_type}
+    return {"url": url, "key": req.key, "content_type": content_type}
 
 
 @app.get("/api/download/{key:path}")
 def download_file(key: str, request: Request, user: str = Depends(verify_token)):
-    rate_limit("download", user, max_requests=200, window_seconds=3600)
+    rate_limit("download", user, max_requests=240, window_seconds=3600)
 
     head_object_or_404(key)
     disp_name = extract_display_name(key)
@@ -593,58 +899,313 @@ def download_file(key: str, request: Request, user: str = Depends(verify_token))
     return {"url": url, "filename": disp_name}
 
 
+@app.post("/api/download-batch")
+def download_batch(req: BatchDownloadRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("download_batch", user, max_requests=180, window_seconds=3600)
+
+    keys = [k for k in dict.fromkeys(req.keys) if k and not is_protected_key(k)]
+    if not keys:
+        raise HTTPException(status_code=400, detail="No valid files requested")
+    if len(keys) > MAX_BATCH_DOWNLOAD:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_DOWNLOAD} files per batch")
+
+    urls = {}
+    try:
+        for key in keys:
+            disp_name = extract_display_name(key)
+            params = {
+                "Bucket": B2_BUCKET_NAME,
+                "Key": key,
+                "ResponseContentDisposition": build_content_disposition(disp_name, inline=req.inline),
+            }
+            if req.inline:
+                params["ResponseContentType"] = guess_content_type_for_name(disp_name)
+            urls[key] = s3.generate_presigned_url(
+                "get_object",
+                Params=params,
+                ExpiresIn=PRESIGN_EXPIRY_SECONDS,
+            )
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to generate batch URLs")
+
+    return {"urls": urls}
+
+
 @app.get("/api/preview")
 def preview_file(key: str, request: Request, user: str = Depends(verify_token)):
-    rate_limit("preview", user, max_requests=200, window_seconds=3600)
+    rate_limit("preview", user, max_requests=240, window_seconds=3600)
 
     head = head_object_or_404(key)
     size = int(head.get("ContentLength", 0))
     content_type = resolve_content_type(key, head.get("ContentType", ""))
 
     disp_name = extract_display_name(key)
-    ext = disp_name.rsplit(".", 1)[-1].lower() if "." in disp_name else ""
+    ext = extract_extension(disp_name)
+
+    def presign_inline(ct_override: str = None) -> str:
+        params = {
+            "Bucket": B2_BUCKET_NAME,
+            "Key": key,
+            "ResponseContentDisposition": build_content_disposition(disp_name, inline=True),
+        }
+        if ct_override:
+            params["ResponseContentType"] = ct_override
+        try:
+            return s3.generate_presigned_url(
+                "get_object",
+                Params=params,
+                ExpiresIn=PRESIGN_EXPIRY_SECONDS,
+            )
+        except (ClientError, BotoCoreError):
+            raise HTTPException(status_code=503, detail="Failed to generate preview URL")
+
+    if disp_name.lower().endswith(".gvenc"):
+        return {
+            "type": "encrypted",
+            "url": presign_inline("application/octet-stream"),
+            "size": size,
+            "filename": disp_name,
+        }
+
+    is_svg = ext == "svg" or content_type == "image/svg+xml"
+    is_media_image = (not is_svg) and (ext in MEDIA_IMAGE_EXTENSIONS or content_type.startswith("image/"))
+    is_media_video = ext in MEDIA_VIDEO_EXTENSIONS or content_type.startswith("video/")
+    is_media_audio = ext in MEDIA_AUDIO_EXTENSIONS or content_type.startswith("audio/")
+    is_pdf = ext == "pdf" or content_type == "application/pdf"
+
+    if is_media_image or is_media_video or is_media_audio or is_pdf:
+        return {
+            "type": "binary",
+            "url": presign_inline(content_type),
+            "content_type": content_type,
+            "size": size,
+        }
+
+    if ext in OFFICE_PREVIEW_EXTENSIONS:
+        return {
+            "type": "office",
+            "subtype": ext,
+            "url": presign_inline(content_type),
+            "content_type": content_type,
+            "size": size,
+        }
+
+    if ext in ARCHIVE_PREVIEW_EXTENSIONS:
+        return {
+            "type": "archive",
+            "subtype": ext,
+            "url": presign_inline(content_type),
+            "content_type": content_type,
+            "size": size,
+        }
 
     text_mimes = (
         "text/",
         "application/json",
         "application/xml",
         "application/javascript",
+        "application/x-javascript",
         "application/xhtml+xml",
+        "application/toml",
+        "application/x-yaml",
+        "application/yaml",
+        "application/sql",
         "image/svg+xml",
     )
-    is_text = ext in TEXT_EXTENSIONS or any(content_type.startswith(t) for t in text_mimes)
+    is_known_text = is_svg or ext in TEXT_EXTENSIONS or any(content_type.startswith(t) for t in text_mimes)
 
-    if is_text:
-        if size > MAX_TEXT_PREVIEW_BYTES:
-            return {"type": "too_large", "content_type": content_type}
-        try:
-            obj = s3.get_object(Bucket=B2_BUCKET_NAME, Key=key)
-            content = obj["Body"].read()
-        except (ClientError, BotoCoreError):
-            raise HTTPException(status_code=503, detail="Failed to fetch file")
+    if size == 0:
         return {
             "type": "text",
-            "content": content.decode("utf-8", errors="replace"),
+            "content": "",
+            "truncated": False,
+            "total_size": 0,
             "content_type": content_type or "text/plain",
             "extension": ext,
         }
 
-    disposition = build_content_disposition(disp_name, inline=True)
+    if not is_known_text:
+        end_byte = min(size - 1, SNIFF_BYTES - 1)
+        try:
+            probe = s3.get_object(
+                Bucket=B2_BUCKET_NAME,
+                Key=key,
+                Range=f"bytes=0-{end_byte}",
+            )
+            sample = probe["Body"].read()
+        except (ClientError, BotoCoreError):
+            raise HTTPException(status_code=503, detail="Failed to inspect file")
+
+        if not is_probably_text(sample):
+            return {
+                "type": "binary",
+                "url": presign_inline(content_type),
+                "content_type": content_type,
+                "size": size,
+            }
+
+        if size <= SNIFF_BYTES:
+            return {
+                "type": "text",
+                "content": decode_text_bytes(sample),
+                "truncated": False,
+                "total_size": size,
+                "content_type": "text/plain",
+                "extension": ext,
+            }
+
+    if size > MAX_TEXT_PREVIEW_BYTES:
+        end_byte = min(size - 1, PARTIAL_TEXT_BYTES - 1)
+        try:
+            obj = s3.get_object(
+                Bucket=B2_BUCKET_NAME,
+                Key=key,
+                Range=f"bytes=0-{end_byte}",
+            )
+            raw = obj["Body"].read()
+        except (ClientError, BotoCoreError):
+            raise HTTPException(status_code=503, detail="Failed to fetch file preview")
+        return {
+            "type": "text",
+            "content": decode_text_bytes(raw),
+            "truncated": True,
+            "preview_bytes": len(raw),
+            "total_size": size,
+            "content_type": content_type or "text/plain",
+            "extension": ext,
+        }
+
     try:
-        url = s3.generate_presigned_url(
-            "get_object",
-            Params={
-                "Bucket": B2_BUCKET_NAME,
-                "Key": key,
-                "ResponseContentDisposition": disposition,
-                "ResponseContentType": content_type,
-            },
-            ExpiresIn=PRESIGN_EXPIRY_SECONDS,
+        obj = s3.get_object(Bucket=B2_BUCKET_NAME, Key=key)
+        raw = obj["Body"].read()
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to fetch file")
+
+    return {
+        "type": "text",
+        "content": decode_text_bytes(raw),
+        "truncated": False,
+        "total_size": size,
+        "content_type": content_type or "text/plain",
+        "extension": ext,
+    }
+
+
+@app.post("/api/folder/create")
+def create_folder(req: FolderPathRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("folder", user, max_requests=60, window_seconds=3600)
+    folder = sanitize_folder_path(req.path)
+    if not folder:
+        raise HTTPException(status_code=400, detail="Folder name is required")
+
+    marker_key = f"{folder}/{FOLDER_MARKER}"
+    try:
+        s3.put_object(
+            Bucket=B2_BUCKET_NAME,
+            Key=marker_key,
+            Body=b"",
+            ContentType="application/x-directory",
         )
     except (ClientError, BotoCoreError):
-        raise HTTPException(status_code=503, detail="Failed to generate preview URL")
+        raise HTTPException(status_code=503, detail="Failed to create folder")
 
-    return {"type": "binary", "url": url, "content_type": content_type}
+    return {"status": "created", "path": folder}
+
+
+@app.post("/api/folder/rename")
+def rename_folder(req: FolderRenameRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("folder", user, max_requests=40, window_seconds=3600)
+    old_path = sanitize_folder_path(req.old_path)
+    new_path = sanitize_folder_path(req.new_path)
+    if not old_path or not new_path:
+        raise HTTPException(status_code=400, detail="Invalid folder path")
+    if old_path == new_path:
+        return {"status": "unchanged", "path": old_path}
+    if new_path.startswith(old_path + "/"):
+        raise HTTPException(status_code=400, detail="Cannot move a folder inside itself")
+
+    old_prefix = f"{old_path}/"
+    new_prefix = f"{new_path}/"
+
+    try:
+        dest_check = s3.list_objects_v2(Bucket=B2_BUCKET_NAME, Prefix=new_prefix, MaxKeys=1)
+        if dest_check.get("KeyCount", 0) > 0:
+            raise HTTPException(status_code=409, detail="A folder with that name already exists")
+
+        keys_to_move = []
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=old_prefix):
+            for obj in page.get("Contents", []):
+                keys_to_move.append(obj["Key"])
+
+        if not keys_to_move:
+            raise HTTPException(status_code=404, detail="Folder not found")
+
+        copied_old = []
+        for old_key in keys_to_move:
+            suffix = old_key[len(old_prefix) :]
+            new_key = f"{new_prefix}{suffix}"
+            s3.copy_object(
+                Bucket=B2_BUCKET_NAME,
+                CopySource={"Bucket": B2_BUCKET_NAME, "Key": old_key},
+                Key=new_key,
+                MetadataDirective="COPY",
+            )
+            copied_old.append(old_key)
+
+        delete_keys_in_chunks(copied_old)
+    except HTTPException:
+        raise
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to rename folder")
+
+    return {"status": "renamed", "path": new_path, "count": len(copied_old)}
+
+
+@app.post("/api/folder/delete")
+def delete_folder(req: FolderPathRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("delete", user, max_requests=60, window_seconds=3600)
+    folder = sanitize_folder_path(req.path)
+    if not folder:
+        raise HTTPException(status_code=400, detail="Invalid folder path")
+
+    prefix = f"{folder}/"
+    ts = int(time.time())
+    moved_count = 0
+
+    try:
+        all_keys = []
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                all_keys.append(obj["Key"])
+
+        if not all_keys:
+            raise HTTPException(status_code=404, detail="Folder not found")
+
+        to_delete = []
+        for key in all_keys:
+            _, leaf = split_key_path(key)
+            if leaf == FOLDER_MARKER:
+                to_delete.append(key)
+                continue
+            trash_key = f"{TRASH_PREFIX}{ts}/{key}"
+            s3.copy_object(
+                Bucket=B2_BUCKET_NAME,
+                CopySource={"Bucket": B2_BUCKET_NAME, "Key": key},
+                Key=trash_key,
+                MetadataDirective="COPY",
+            )
+            to_delete.append(key)
+            moved_count += 1
+
+        delete_keys_in_chunks(to_delete)
+    except HTTPException:
+        raise
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to delete folder")
+
+    return {"status": "trashed", "path": folder, "count": moved_count}
 
 
 @app.post("/api/rename")
@@ -657,10 +1218,12 @@ def rename_file(req: RenameRequest, request: Request, user: str = Depends(verify
     check_file_extension(safe_name)
 
     old_key = req.key
-    idx = old_key.find("_")
-    prefix = old_key[:idx] if idx > 0 else uuid.uuid4().hex[:8]
-    new_key = f"{prefix}_{safe_name}"
-    ensure_not_internal_key(new_key)
+    folder, old_leaf = split_key_path(old_key)
+    match = UUID_PREFIX_RE.match(old_leaf)
+    prefix = old_leaf[:8] if match else uuid.uuid4().hex[:8]
+    new_leaf = f"{prefix}_{safe_name}"
+    new_key = f"{folder}/{new_leaf}" if folder else new_leaf
+    ensure_active_file_key(new_key)
 
     if new_key == old_key:
         return {"status": "unchanged", "key": old_key}
@@ -668,11 +1231,15 @@ def rename_file(req: RenameRequest, request: Request, user: str = Depends(verify
     if object_exists(new_key):
         raise HTTPException(status_code=409, detail="A file with that name already exists")
 
+    new_ct = guess_content_type_for_name(safe_name)
+
     try:
         s3.copy_object(
             Bucket=B2_BUCKET_NAME,
             CopySource={"Bucket": B2_BUCKET_NAME, "Key": old_key},
             Key=new_key,
+            ContentType=new_ct,
+            MetadataDirective="REPLACE",
         )
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Rename failed while copying file")
@@ -685,35 +1252,196 @@ def rename_file(req: RenameRequest, request: Request, user: str = Depends(verify
     return {"status": "renamed", "key": new_key}
 
 
+@app.post("/api/move")
+def move_files(req: MoveRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("rename", user, max_requests=60, window_seconds=3600)
+
+    target = sanitize_folder_path(req.target_folder)
+    keys = [k for k in dict.fromkeys(req.keys) if k and not is_protected_key(k)]
+    if not keys:
+        raise HTTPException(status_code=400, detail="No files selected")
+    if len(keys) > MAX_BATCH_MUTATE:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_MUTATE} files at once")
+
+    moved = []
+    old_to_delete = []
+
+    try:
+        for old_key in keys:
+            _, leaf = split_key_path(old_key)
+            new_key = f"{target}/{leaf}" if target else leaf
+            if new_key == old_key:
+                continue
+            if object_exists(new_key):
+                disp = extract_display_name(old_key)
+                new_leaf = f"{uuid.uuid4().hex[:8]}_{disp}"
+                new_key = f"{target}/{new_leaf}" if target else new_leaf
+
+            s3.copy_object(
+                Bucket=B2_BUCKET_NAME,
+                CopySource={"Bucket": B2_BUCKET_NAME, "Key": old_key},
+                Key=new_key,
+                MetadataDirective="COPY",
+            )
+            old_to_delete.append(old_key)
+            moved.append({"from": old_key, "to": new_key})
+
+        if old_to_delete:
+            delete_keys_in_chunks(old_to_delete)
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Move failed")
+
+    return {"status": "moved", "count": len(moved), "moved": moved}
+
+
 @app.delete("/api/delete-file")
 def delete_file(key: str, request: Request, user: str = Depends(verify_token)):
     rate_limit("delete", user, max_requests=100, window_seconds=3600)
 
     head_object_or_404(key)
+    ts = int(time.time())
+    trash_key = f"{TRASH_PREFIX}{ts}/{key}"
+
     try:
+        s3.copy_object(
+            Bucket=B2_BUCKET_NAME,
+            CopySource={"Bucket": B2_BUCKET_NAME, "Key": key},
+            Key=trash_key,
+            MetadataDirective="COPY",
+        )
         s3.delete_object(Bucket=B2_BUCKET_NAME, Key=key)
     except (ClientError, BotoCoreError):
-        raise HTTPException(status_code=503, detail="Delete failed")
+        raise HTTPException(status_code=503, detail="Failed to move file to trash")
 
-    return {"status": "deleted"}
+    return {"status": "trashed", "trash_key": trash_key}
 
 
 @app.post("/api/delete-bulk")
 def delete_bulk(req: BulkDeleteRequest, request: Request, user: str = Depends(verify_token)):
     rate_limit("delete", user, max_requests=60, window_seconds=3600)
 
-    keys = [k for k in dict.fromkeys(req.keys) if k and k != AUTH_STATE_KEY]
+    keys = [k for k in dict.fromkeys(req.keys) if k and not is_protected_key(k)]
     if not keys:
         raise HTTPException(status_code=400, detail="No files selected")
-    if len(keys) > 100:
-        raise HTTPException(status_code=400, detail="Too many files selected at once")
+    if len(keys) > MAX_BATCH_MUTATE:
+        raise HTTPException(status_code=400, detail=f"Too many files selected at once (max {MAX_BATCH_MUTATE})")
+
+    ts = int(time.time())
+    trashed = []
+    try:
+        for key in keys:
+            trash_key = f"{TRASH_PREFIX}{ts}/{key}"
+            s3.copy_object(
+                Bucket=B2_BUCKET_NAME,
+                CopySource={"Bucket": B2_BUCKET_NAME, "Key": key},
+                Key=trash_key,
+                MetadataDirective="COPY",
+            )
+            trashed.append(key)
+        delete_keys_in_chunks(trashed)
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Bulk trash failed")
+
+    return {"status": "trashed", "count": len(trashed)}
+
+
+@app.post("/api/trash/restore")
+def restore_trash(req: TrashRestoreRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("delete", user, max_requests=60, window_seconds=3600)
+
+    trash_keys = [k for k in dict.fromkeys(req.trash_keys) if parse_trash_key(k)]
+    if not trash_keys:
+        raise HTTPException(status_code=400, detail="No valid trash items selected")
+    if len(trash_keys) > MAX_BATCH_MUTATE:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_MUTATE} items at once")
+
+    restored = []
+    to_remove = []
+    try:
+        for tkey in trash_keys:
+            parsed = parse_trash_key(tkey)
+            if not parsed:
+                continue
+            _, orig_key = parsed
+            dest_key = orig_key
+            if object_exists(dest_key):
+                folder, _ = split_key_path(orig_key)
+                disp = extract_display_name(orig_key)
+                new_leaf = f"{uuid.uuid4().hex[:8]}_{disp}"
+                dest_key = f"{folder}/{new_leaf}" if folder else new_leaf
+
+            s3.copy_object(
+                Bucket=B2_BUCKET_NAME,
+                CopySource={"Bucket": B2_BUCKET_NAME, "Key": tkey},
+                Key=dest_key,
+                MetadataDirective="COPY",
+            )
+            to_remove.append(tkey)
+            restored.append(dest_key)
+
+        if to_remove:
+            delete_keys_in_chunks(to_remove)
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Restore failed")
+
+    return {"status": "restored", "count": len(restored), "keys": restored}
+
+
+@app.post("/api/trash/delete")
+def delete_trash(req: TrashDeleteRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("delete", user, max_requests=60, window_seconds=3600)
 
     try:
-        s3.delete_objects(
-            Bucket=B2_BUCKET_NAME,
-            Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True},
+        if req.empty_all:
+            all_trash = []
+            paginator = s3.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=TRASH_PREFIX):
+                for obj in page.get("Contents", []):
+                    all_trash.append(obj["Key"])
+            if all_trash:
+                delete_keys_in_chunks(all_trash)
+            return {"status": "emptied", "count": len(all_trash)}
+
+        trash_keys = [k for k in dict.fromkeys(req.trash_keys) if parse_trash_key(k)]
+        if not trash_keys:
+            raise HTTPException(status_code=400, detail="No valid trash items selected")
+        if len(trash_keys) > MAX_BATCH_MUTATE:
+            raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_MUTATE} items at once")
+        delete_keys_in_chunks(trash_keys)
+        return {"status": "deleted", "count": len(trash_keys)}
+    except HTTPException:
+        raise
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Permanent delete failed")
+
+
+@app.post("/api/share")
+def create_share_link(req: ShareRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("share", user, max_requests=60, window_seconds=3600)
+
+    if req.expires_in not in SHARE_TTL_OPTIONS:
+        raise HTTPException(status_code=400, detail="Invalid expiry duration")
+
+    head_object_or_404(req.key)
+    disp_name = extract_display_name(req.key)
+    disposition = build_content_disposition(disp_name, inline=False)
+
+    try:
+        url = s3.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": B2_BUCKET_NAME,
+                "Key": req.key,
+                "ResponseContentDisposition": disposition,
+            },
+            ExpiresIn=req.expires_in,
         )
     except (ClientError, BotoCoreError):
-        raise HTTPException(status_code=503, detail="Bulk delete failed")
+        raise HTTPException(status_code=503, detail="Failed to generate share link")
 
-    return {"status": "deleted", "count": len(keys)}
+    return {
+        "url": url,
+        "expires_in": req.expires_in,
+        "expires_at": int(time.time()) + req.expires_in,
+        "filename": disp_name,
+    }
