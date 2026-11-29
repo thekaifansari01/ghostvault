@@ -1,7 +1,6 @@
 fastapi
 uvicorn
-python-multipart
-pyjwt
-argon2-cffi
 python-dotenv
-requests
+PyJWT
+argon2-cffi
+boto3

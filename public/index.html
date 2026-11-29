@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#050509">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -104,6 +104,11 @@
         <kbd>⌘K</kbd>
       </button>
 
+      <button id="sound-btn" class="btn-icon-ghost cursor-magnetic" aria-label="Toggle Sound" title="sound">
+        <svg class="icon-sound-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        <svg class="icon-sound-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+      </button>
+
       <button id="theme-btn" class="btn-icon-ghost cursor-magnetic" aria-label="Toggle Theme" title="theme">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
       </button>
@@ -161,17 +166,25 @@
         </div>
         <div class="upload-text">
           <strong>drop it like it's hot</strong>
-          <span>or <u>tap to browse</u> · paste · multiple allowed</span>
+          <span>or <u>tap to browse</u> · paste · up to 100 MB per file</span>
         </div>
       </div>
     </section>
 
-    <section id="upload-queue" class="upload-queue hidden" aria-live="polite"></section>
-
     <section class="files-section">
       <div class="section-header">
         <h3>your stash</h3>
-        <span class="count-chip" id="files-count-chip"></span>
+        <div class="section-header-right">
+          <select id="sort-select" class="sort-select cursor-magnetic" aria-label="Sort files">
+            <option value="date-desc">newest first</option>
+            <option value="date-asc">oldest first</option>
+            <option value="name-asc">name a–z</option>
+            <option value="name-desc">name z–a</option>
+            <option value="size-desc">largest first</option>
+            <option value="size-asc">smallest first</option>
+          </select>
+          <span class="count-chip" id="files-count-chip"></span>
+        </div>
       </div>
 
       <div class="stash-search" id="stash-search-wrap">
@@ -190,10 +203,31 @@
         </button>
       </div>
 
+      <div id="bulk-bar" class="bulk-bar hidden" role="region" aria-label="Bulk actions">
+        <label class="bulk-select-all">
+          <input type="checkbox" id="bulk-select-all">
+          <span id="bulk-count">0 selected</span>
+        </label>
+        <div class="bulk-actions">
+          <button type="button" id="bulk-cancel" class="btn-ghost bulk-btn cursor-magnetic">clear</button>
+          <button type="button" id="bulk-delete" class="btn-danger bulk-btn cursor-magnetic">delete selected</button>
+        </div>
+      </div>
+
       <div id="files-list" class="files-list"></div>
     </section>
 
   </main>
+
+  <aside id="upload-queue" class="upload-queue hidden" aria-live="polite">
+    <div class="upload-dock-header">
+      <span id="upload-dock-title" class="upload-dock-title">uploads</span>
+      <button type="button" id="upload-dock-close" class="upload-dock-close" aria-label="Dismiss uploads">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div id="upload-dock-list" class="upload-dock-list"></div>
+  </aside>
 
   <button id="fab-upload" class="fab cursor-magnetic" aria-label="Upload files">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="22" height="22"><path d="M12 5v14M5 12h14"/></svg>
