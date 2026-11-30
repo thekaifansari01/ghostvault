@@ -1,11 +1,29 @@
 import {
   $, state, escapeHtml, formatSize, splitKeyPath, displayName,
-  getFileCategory, trapFocus, playSound,
+  getFileCategory, getFileTags, isPinned, trapFocus, playSound,
 } from './api.js';
 
 const JUNK_SEGMENTS = new Set([
   'node_modules', '.git', '__pycache__', '.ds_store', 'thumbs.db', 'desktop.ini',
 ]);
+
+let internalDragKeys = [];
+
+export function setInternalDragKeys(keys) {
+  internalDragKeys = Array.isArray(keys) ? keys.filter(Boolean) : [];
+}
+
+export function getInternalDragKeys() {
+  return internalDragKeys.slice();
+}
+
+export function clearInternalDragKeys() {
+  internalDragKeys = [];
+}
+
+export function isInternalDragActive() {
+  return internalDragKeys.length > 0;
+}
 
 export function isJunkPath(relPath) {
   const parts = String(relPath || '').replace(/\\/g, '/').split('/').filter(Boolean);
@@ -280,9 +298,14 @@ export function promptMoveTarget(folders, currentFolder, count) {
   });
 }
 
-export function sortFileItems(list, mode) {
+export function sortFileItems(list, mode, floatPinned = true) {
   const arr = list.slice();
   arr.sort((a, b) => {
+    if (floatPinned) {
+      const pa = isPinned(a.key) ? 1 : 0;
+      const pb = isPinned(b.key) ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+    }
     if (mode === 'date-asc') return String(a.last_modified).localeCompare(String(b.last_modified));
     if (mode === 'name-asc') return displayName(a.key).localeCompare(displayName(b.key), undefined, { sensitivity: 'base' });
     if (mode === 'name-desc') return displayName(b.key).localeCompare(displayName(a.key), undefined, { sensitivity: 'base' });
@@ -293,23 +316,48 @@ export function sortFileItems(list, mode) {
   return arr;
 }
 
-export function getFolderViewItems(files, folders, currentFolder, query, filterType, sortBy) {
+export function getFolderViewItems(files, folders, currentFolder, query, filterType, sortBy, activeTag = null) {
   const q = (query || '').toLowerCase().trim();
   const scopePrefix = currentFolder ? `${currentFolder}/` : '';
-  const isFiltering = Boolean(q) || filterType !== 'all';
+  const isCrossFolderFilter = filterType === 'pinned' || filterType === 'recent' || Boolean(activeTag);
+  const isFiltering = Boolean(q) || filterType !== 'all' || Boolean(activeTag);
+  const recentCutoff = Date.now() - 7 * 86400 * 1000;
 
   if (isFiltering) {
+    const isHashTagQuery = q.startsWith('#') && q.length > 1;
+    const tagQuery = isHashTagQuery ? q.slice(1) : '';
+    const notesMap = state.meta?.notes || {};
+
     const matched = files.filter((f) => {
-      if (currentFolder && !f.key.startsWith(scopePrefix)) return false;
-      if (filterType !== 'all' && getFileCategory(f.key) !== filterType) return false;
+      if (!isCrossFolderFilter && currentFolder && !f.key.startsWith(scopePrefix)) return false;
+
+      if (filterType === 'pinned' && !isPinned(f.key)) return false;
+      if (filterType === 'recent') {
+        const ts = new Date(f.last_modified).getTime();
+        if (!Number.isFinite(ts) || ts < recentCutoff) return false;
+      }
+      if (filterType !== 'all' && filterType !== 'pinned' && filterType !== 'recent') {
+        if (getFileCategory(f.key) !== filterType) return false;
+      }
+
+      const fileTags = getFileTags(f.key);
+      if (activeTag && !fileTags.includes(activeTag)) return false;
+
       if (q) {
+        if (isHashTagQuery) {
+          return fileTags.some((t) => t.includes(tagQuery));
+        }
         const name = displayName(f.key).toLowerCase();
         const folder = splitKeyPath(f.key).folder.toLowerCase();
-        return name.includes(q) || folder.includes(q);
+        const note = String(notesMap[f.key] || '').toLowerCase();
+        return name.includes(q)
+          || folder.includes(q)
+          || fileTags.some((t) => t.includes(q))
+          || note.includes(q);
       }
       return true;
     });
-    return { subfolders: [], files: sortFileItems(matched, sortBy) };
+    return { subfolders: [], files: sortFileItems(matched, sortBy, true) };
   }
 
   const directFolders = new Map();
@@ -349,10 +397,10 @@ export function getFolderViewItems(files, folders, currentFolder, query, filterT
     a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
   );
 
-  return { subfolders, files: sortFileItems(directFiles, sortBy) };
+  return { subfolders, files: sortFileItems(directFiles, sortBy, true) };
 }
 
-export function renderBreadcrumbs(container, currentFolder, trashMode, onNavigate) {
+export function renderBreadcrumbs(container, currentFolder, trashMode, onNavigate, onDropToFolder = null) {
   if (!container) return;
   if (trashMode) {
     container.innerHTML = `<button type="button" class="crumb-btn active" data-folder="">🗑️ trash</button>`;
@@ -381,5 +429,27 @@ export function renderBreadcrumbs(container, currentFolder, trashMode, onNavigat
         onNavigate(target);
       }
     });
+
+    if (onDropToFolder) {
+      btn.addEventListener('dragover', (e) => {
+        if (!isInternalDragActive()) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        btn.classList.add('drop-target');
+      });
+      btn.addEventListener('dragleave', () => {
+        btn.classList.remove('drop-target');
+      });
+      btn.addEventListener('drop', (e) => {
+        btn.classList.remove('drop-target');
+        if (!isInternalDragActive()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const keys = getInternalDragKeys();
+        clearInternalDragKeys();
+        const target = btn.dataset.folder || '';
+        if (keys.length) onDropToFolder(keys, target);
+      });
+    }
   });
 }

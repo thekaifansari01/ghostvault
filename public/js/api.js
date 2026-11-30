@@ -1,6 +1,8 @@
 export const API = '/api';
-export const MAX_FILE_SIZE = 100 * 1024 * 1024;
+export const MAX_FILE_SIZE = 500 * 1024 * 1024;
+export const MAX_ENCRYPT_SIZE = 100 * 1024 * 1024;
 export const MAX_TOTAL_FILES = 2000;
+export const STORAGE_QUOTA_BYTES = 10 * 1024 * 1024 * 1024;
 
 export const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 export const ICON_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M20 6 9 17l-5-5"/></svg>';
@@ -19,6 +21,15 @@ export const state = {
   files: [],
   folders: [],
   trash: [],
+  trashSize: 0,
+  versionsSize: 0,
+  meta: {
+    pinned: [],
+    tags: {},
+    notes: {},
+    shares: [],
+    activity: [],
+  },
   filteredFiles: [],
   visibleFolders: [],
   selectedKeys: new Set(),
@@ -26,10 +37,13 @@ export const state = {
   currentFolder: '',
   trashMode: false,
   filterType: 'all',
+  activeTag: null,
   viewMode: 'list',
   query: '',
   sortBy: 'date-desc',
   listLoaded: false,
+  lastListFetch: 0,
+  kbIndex: -1,
   lastFocused: null,
   activeUploads: 0,
   uploadQueue: [],
@@ -173,6 +187,42 @@ export function getFileCategory(key) {
   if (meta.type === 'doc' || meta.type === 'pdf' || meta.type === 'data') return 'doc';
   if (meta.type === 'video' || meta.type === 'audio') return 'media';
   return 'other';
+}
+
+export function isPinned(key) {
+  return Boolean(key && Array.isArray(state.meta?.pinned) && state.meta.pinned.includes(key));
+}
+
+export function getFileTags(key) {
+  if (!key || !state.meta?.tags) return [];
+  const list = state.meta.tags[key];
+  return Array.isArray(list) ? list : [];
+}
+
+export function getAllUniqueTags() {
+  const counts = new Map();
+  const tagsMap = state.meta?.tags || {};
+  for (const list of Object.values(tagsMap)) {
+    if (!Array.isArray(list)) continue;
+    for (const tag of list) {
+      counts.set(tag, (counts.get(tag) || 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tag, count]) => ({ tag, count }));
+}
+
+export function formatFullDate(ts) {
+  const d = typeof ts === 'number' ? new Date(ts * 1000) : new Date(ts);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 let audioCtx = null;

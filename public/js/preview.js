@@ -1,15 +1,18 @@
 import {
   $, state, api, ICON_COPY, ICON_CHECK,
-  escapeHtml, formatSize, displayName, baseDisplayName, getFileExtension,
-  isEncryptedKey, playSound, showToast, trapFocus, copyTextToClipboard, loadScript,
+  escapeHtml, escapeRegex, formatSize, displayName, baseDisplayName,
+  getFileExtension, isEncryptedKey, isPinned,
+  playSound, showToast, showConfirm, trapFocus, copyTextToClipboard, loadScript,
 } from './api.js';
-import { decryptBuffer, promptPassphrase } from './crypto.js';
+import { encryptBuffer, decryptWithSession, guessMimeFromName } from './crypto.js';
 
 const MARKED_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js';
 const PURIFY_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js';
 const XLSX_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
 const MAMMOTH_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js';
 const JSZIP_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
+const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+const PDFJS_WORKER_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
 const pState = {
   key: null,
@@ -24,10 +27,28 @@ const pState = {
   modeLabels: null,
   truncated: false,
   editing: false,
+  dirty: false,
+  wordWrap: true,
+  isEncrypted: false,
+  activePassphrase: null,
   decryptedBlob: null,
   decryptedFilename: null,
   workbook: null,
   activeSheet: 0,
+  findOpen: false,
+  findQuery: '',
+  findHits: [],
+  findIndex: -1,
+  imgZoom: 1,
+  imgRotate: 0,
+  imgPanX: 0,
+  imgPanY: 0,
+  pdfUrl: null,
+  pdfDoc: null,
+  pdfPage: 1,
+  pdfScale: 1.2,
+  pdfMode: 'native',
+  pdfRenderTask: null,
 };
 
 let hooks = {
@@ -35,6 +56,8 @@ let hooks = {
   onDownload: () => {},
   onShare: () => {},
   onSaved: () => {},
+  onTogglePin: async () => {},
+  onOpenInfo: () => {},
 };
 
 function trackBlobUrl(blob) {
@@ -130,16 +153,95 @@ function renderRowsTable(rows) {
   return `<div class="table-preview-wrap"><table class="data-table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>${note}`;
 }
 
+function clearFindMarks() {
+  pState.findHits = [];
+  pState.findIndex = -1;
+  $('preview-find-count').textContent = '0/0';
+}
+
+function highlightFindInElement(rootEl, query) {
+  clearFindMarks();
+  if (!rootEl || !query) return;
+  const re = new RegExp(escapeRegex(query), 'gi');
+  const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let n;
+  while ((n = walker.nextNode())) {
+    if (n.nodeValue && re.test(n.nodeValue)) {
+      nodes.push(n);
+    }
+    re.lastIndex = 0;
+  }
+
+  for (const textNode of nodes) {
+    const val = textNode.nodeValue;
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(val)) !== null) {
+      if (m.index > lastIdx) {
+        frag.appendChild(document.createTextNode(val.slice(lastIdx, m.index)));
+      }
+      const mark = document.createElement('mark');
+      mark.className = 'find-hit';
+      mark.textContent = m[0];
+      frag.appendChild(mark);
+      pState.findHits.push(mark);
+      lastIdx = m.index + m[0].length;
+      if (pState.findHits.length >= 800) break;
+    }
+    if (lastIdx < val.length) {
+      frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+    }
+    textNode.parentNode?.replaceChild(frag, textNode);
+    if (pState.findHits.length >= 800) break;
+  }
+
+  if (pState.findHits.length) {
+    pState.findIndex = 0;
+    activateFindHit(0);
+  }
+}
+
+function activateFindHit(index) {
+  if (!pState.findHits.length) {
+    $('preview-find-count').textContent = '0/0';
+    return;
+  }
+  const len = pState.findHits.length;
+  pState.findIndex = ((index % len) + len) % len;
+  pState.findHits.forEach((el, idx) => el.classList.toggle('active', idx === pState.findIndex));
+  const active = pState.findHits[pState.findIndex];
+  if (active) active.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  $('preview-find-count').textContent = `${pState.findIndex + 1}/${len}`;
+}
+
 function renderCodeBlock(text, ext) {
   const body = $('preview-body');
   const lang = extToPrismLang(ext);
   const cls = lang ? ` class="language-${lang}"` : '';
-  body.innerHTML = `<pre${cls}><code${cls}>${escapeHtml(text)}</code></pre>`;
-  if (lang && window.Prism && typeof window.Prism.highlightElement === 'function') {
-    const codeEl = body.querySelector('code');
-    if (codeEl) {
-      try { window.Prism.highlightElement(codeEl); } catch (_) {}
-    }
+  const lineCount = Math.max(1, String(text).split('\n').length);
+  const gutterNums = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
+  const wrapCls = pState.wordWrap ? '' : ' nowrap';
+
+  body.innerHTML = `
+    <div class="code-viewer-wrap${wrapCls}">
+      <div class="code-gutter" aria-hidden="true">${gutterNums}</div>
+      <pre${cls}><code${cls}>${escapeHtml(text)}</code></pre>
+    </div>`;
+
+  const codeEl = body.querySelector('code');
+  if (lang && codeEl && text.length <= 250000 && window.Prism && typeof window.Prism.highlightElement === 'function') {
+    try { window.Prism.highlightElement(codeEl); } catch (_) {}
+  }
+
+  $('preview-wrap-btn').classList.remove('hidden');
+  $('preview-wrap-btn').textContent = pState.wordWrap ? 'nowrap' : 'wrap';
+  $('preview-find-btn').classList.remove('hidden');
+
+  if (pState.findOpen && pState.findQuery && codeEl) {
+    highlightFindInElement(codeEl, pState.findQuery);
   }
 }
 
@@ -148,6 +250,9 @@ async function renderTextView() {
   const modeBtn = $('preview-mode-btn');
   const text = pState.rawText ?? '';
   const ext = pState.ext;
+
+  $('preview-wrap-btn').classList.add('hidden');
+  $('preview-find-btn').classList.add('hidden');
 
   if (pState.canToggleMode && pState.modeLabels) {
     modeBtn.classList.remove('hidden');
@@ -164,6 +269,10 @@ async function renderTextView() {
       body.innerHTML = `<div class="md-prose">${clean}</div>`;
       if (window.Prism && typeof window.Prism.highlightAllUnder === 'function') {
         try { window.Prism.highlightAllUnder(body); } catch (_) {}
+      }
+      $('preview-find-btn').classList.remove('hidden');
+      if (pState.findOpen && pState.findQuery) {
+        highlightFindInElement(body.querySelector('.md-prose'), pState.findQuery);
       }
       return;
     }
@@ -185,12 +294,18 @@ async function renderTextView() {
       body.innerHTML = `<div class="svg-stage"><img src="${escapeHtml(url)}" alt="SVG preview"></div>`;
       return;
     }
+    if (ext === 'html' || ext === 'htm') {
+      const blob = new Blob([text], { type: 'text/html;charset=utf-8' });
+      const url = trackBlobUrl(blob);
+      body.innerHTML = `<iframe class="html-sandbox-frame" sandbox="" src="${escapeHtml(url)}" title="Sandboxed HTML preview"></iframe>`;
+      return;
+    }
   }
 
   renderCodeBlock(text, ext);
 }
 
-function setupTextCapabilities(text, ext, truncated, isDecrypted) {
+function setupTextCapabilities(text, ext, truncated, isEncryptedFile) {
   pState.rawText = text;
   pState.ext = ext;
   pState.truncated = truncated;
@@ -210,10 +325,165 @@ function setupTextCapabilities(text, ext, truncated, isDecrypted) {
   } else if (ext === 'svg') {
     pState.canToggleMode = true;
     pState.modeLabels = { toRaw: 'code', toRich: 'visual' };
+  } else if (ext === 'html' || ext === 'htm') {
+    pState.canToggleMode = true;
+    pState.modeLabels = { toRaw: 'code', toRich: 'sandbox' };
   }
 
   $('preview-copy').classList.remove('hidden');
-  $('preview-edit').classList.toggle('hidden', truncated || isDecrypted);
+  const canEdit = !truncated && (!isEncryptedFile || Boolean(pState.activePassphrase));
+  $('preview-edit').classList.toggle('hidden', !canEdit);
+}
+
+function applyImageTransform() {
+  const img = $('preview-body').querySelector('.img-viewer-stage img');
+  if (!img) return;
+  img.style.transform = `translate(${pState.imgPanX}px, ${pState.imgPanY}px) scale(${pState.imgZoom}) rotate(${pState.imgRotate}deg)`;
+  $('img-zoom-level').textContent = `${Math.round(pState.imgZoom * 100)}%`;
+}
+
+function resetImageTransform() {
+  pState.imgZoom = 1;
+  pState.imgRotate = 0;
+  pState.imgPanX = 0;
+  pState.imgPanY = 0;
+  applyImageTransform();
+}
+
+function renderImageViewer(url, alt) {
+  const body = $('preview-body');
+  pState.imgZoom = 1;
+  pState.imgRotate = 0;
+  pState.imgPanX = 0;
+  pState.imgPanY = 0;
+
+  body.innerHTML = `<div class="img-viewer-stage" id="img-viewer-stage"><img src="${escapeHtml(url)}" alt="${escapeHtml(alt)}" draggable="false"></div>`;
+  $('preview-image-bar').classList.remove('hidden');
+  $('img-zoom-level').textContent = '100%';
+
+  const stage = $('img-viewer-stage');
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.2 : -0.2;
+    pState.imgZoom = Math.min(4, Math.max(0.5, Number((pState.imgZoom + delta).toFixed(2))));
+    if (pState.imgZoom <= 1) {
+      pState.imgPanX = 0;
+      pState.imgPanY = 0;
+    }
+    applyImageTransform();
+  }, { passive: false });
+
+  stage.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    startX = e.clientX - pState.imgPanX;
+    startY = e.clientY - pState.imgPanY;
+    stage.classList.add('grabbing');
+    stage.setPointerCapture(e.pointerId);
+  });
+
+  stage.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    pState.imgPanX = e.clientX - startX;
+    pState.imgPanY = e.clientY - startY;
+    applyImageTransform();
+  });
+
+  const endDrag = () => {
+    dragging = false;
+    stage.classList.remove('grabbing');
+  };
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+  stage.addEventListener('dblclick', () => {
+    if (pState.imgZoom === 1 && pState.imgRotate === 0) {
+      pState.imgZoom = 2;
+      applyImageTransform();
+    } else {
+      resetImageTransform();
+    }
+  });
+}
+
+async function renderPdfPage(pageNum) {
+  if (!pState.pdfDoc) return;
+  const total = pState.pdfDoc.numPages;
+  const target = Math.min(total, Math.max(1, pageNum));
+  pState.pdfPage = target;
+  $('pdf-page-info').textContent = `${target} / ${total}`;
+  $('pdf-prev').disabled = target <= 1;
+  $('pdf-next').disabled = target >= total;
+
+  if (pState.pdfRenderTask) {
+    try { pState.pdfRenderTask.cancel(); } catch (_) {}
+    pState.pdfRenderTask = null;
+  }
+
+  const page = await pState.pdfDoc.getPage(target);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const viewport = page.getViewport({ scale: pState.pdfScale * dpr });
+
+  const body = $('preview-body');
+  let canvas = body.querySelector('.pdf-canvas-wrap canvas');
+  if (!canvas) {
+    body.innerHTML = '<div class="pdf-canvas-wrap"><canvas></canvas></div>';
+    canvas = body.querySelector('canvas');
+  }
+  canvas.width = Math.floor(viewport.width);
+  canvas.height = Math.floor(viewport.height);
+  canvas.style.width = `${Math.floor(viewport.width / dpr)}px`;
+
+  const ctx = canvas.getContext('2d');
+  const task = page.render({ canvasContext: ctx, viewport });
+  pState.pdfRenderTask = task;
+  try {
+    await task.promise;
+  } catch (err) {
+    if (err?.name !== 'RenderingCancelledException') throw err;
+  } finally {
+    if (pState.pdfRenderTask === task) pState.pdfRenderTask = null;
+  }
+}
+
+async function renderPdfView(url, reqId) {
+  pState.pdfUrl = url;
+  const body = $('preview-body');
+  const bar = $('preview-pdf-bar');
+  bar.classList.remove('hidden');
+
+  if (pState.pdfMode === 'native') {
+    $('pdf-prev').classList.add('hidden');
+    $('pdf-page-info').classList.add('hidden');
+    $('pdf-next').classList.add('hidden');
+    $('pdf-zoom-out').classList.add('hidden');
+    $('pdf-zoom-in').classList.add('hidden');
+    $('pdf-native-toggle').textContent = 'pdf.js';
+    body.innerHTML = `<iframe src="${escapeHtml(url)}" title="PDF preview"></iframe>`;
+    return;
+  }
+
+  $('pdf-prev').classList.remove('hidden');
+  $('pdf-page-info').classList.remove('hidden');
+  $('pdf-next').classList.remove('hidden');
+  $('pdf-zoom-out').classList.remove('hidden');
+  $('pdf-zoom-in').classList.remove('hidden');
+  $('pdf-native-toggle').textContent = 'native';
+
+  body.innerHTML = '<div class="preview-loading"><div class="spinner-ring"></div><span>rendering PDF…</span></div>';
+  await loadScript(PDFJS_CDN);
+  if (reqId !== pState.requestId) return;
+  if (!window.pdfjsLib) throw new Error('PDF viewer unavailable');
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_CDN;
+
+  const loadingTask = window.pdfjsLib.getDocument(url);
+  pState.pdfDoc = await loadingTask.promise;
+  if (reqId !== pState.requestId) return;
+  pState.pdfPage = 1;
+  pState.pdfScale = window.innerWidth <= 720 ? 1.0 : 1.3;
+  await renderPdfPage(1);
 }
 
 function renderWorkbookSheet(index) {
@@ -293,34 +563,32 @@ function isProbablyTextBuffer(buf) {
   }
 }
 
-async function renderDecryptedBuffer(buf, realName) {
+async function renderDecryptedBuffer(buf, realName, reqId) {
   const ext = getFileExtension(realName);
   const body = $('preview-body');
+  const mime = guessMimeFromName(realName);
 
-  const imgMimes = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', ico: 'image/x-icon', avif: 'image/avif' };
-  const vidMimes = { mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/mp4', ogv: 'video/ogg' };
-  const audMimes = { mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac', opus: 'audio/opus' };
-
-  const mime = imgMimes[ext] || vidMimes[ext] || audMimes[ext] || (ext === 'pdf' ? 'application/pdf' : 'application/octet-stream');
   pState.decryptedBlob = new Blob([buf], { type: mime });
   pState.decryptedFilename = realName;
 
-  if (imgMimes[ext]) {
+  if (mime.startsWith('image/') && ext !== 'svg') {
     const url = trackBlobUrl(pState.decryptedBlob);
-    body.innerHTML = `<img src="${escapeHtml(url)}" alt="${escapeHtml(realName)}">`;
+    renderImageViewer(url, realName);
     return;
   }
   if (ext === 'pdf') {
     const url = trackBlobUrl(pState.decryptedBlob);
-    body.innerHTML = `<iframe src="${escapeHtml(url)}" title="PDF preview"></iframe>`;
+    const isMobile = window.innerWidth <= 720 || window.matchMedia('(pointer: coarse)').matches;
+    pState.pdfMode = isMobile ? 'pdfjs' : 'native';
+    await renderPdfView(url, reqId);
     return;
   }
-  if (vidMimes[ext]) {
+  if (mime.startsWith('video/')) {
     const url = trackBlobUrl(pState.decryptedBlob);
     body.innerHTML = `<video src="${escapeHtml(url)}" controls playsinline></video>`;
     return;
   }
-  if (audMimes[ext]) {
+  if (mime.startsWith('audio/')) {
     const url = trackBlobUrl(pState.decryptedBlob);
     body.innerHTML = `<audio src="${escapeHtml(url)}" controls></audio>`;
     return;
@@ -356,9 +624,22 @@ function updateNavButtons() {
   $('preview-next').classList.toggle('hidden', !show);
 }
 
+export function refreshPreviewPinState() {
+  const btn = $('preview-pin');
+  if (!btn || !pState.key) return;
+  const pinned = isPinned(pState.key);
+  btn.classList.toggle('pinned', pinned);
+  btn.setAttribute('title', pinned ? 'unpin file' : 'pin file');
+}
+
 function resetPreviewHeader() {
   $('preview-badge').classList.add('hidden');
   $('preview-mode-btn').classList.add('hidden');
+  $('preview-wrap-btn').classList.add('hidden');
+  $('preview-find-btn').classList.add('hidden');
+  $('preview-find-bar').classList.add('hidden');
+  $('preview-image-bar').classList.add('hidden');
+  $('preview-pdf-bar').classList.add('hidden');
   $('preview-edit').classList.add('hidden');
   $('preview-save').classList.add('hidden');
   $('preview-cancel-edit').classList.add('hidden');
@@ -367,13 +648,22 @@ function resetPreviewHeader() {
   $('preview-copy').classList.remove('copied');
   $('preview-truncated-bar').classList.add('hidden');
   $('preview-share').classList.toggle('hidden', isEncryptedKey(pState.key));
+  pState.findOpen = false;
+  pState.findQuery = '';
+  clearFindMarks();
+  refreshPreviewPinState();
 }
 
 function enterEditMode() {
   if (pState.rawText === null || pState.truncated) return;
+  if (pState.isEncrypted && !pState.activePassphrase) return;
+  closePreviewFind(false);
   pState.editing = true;
+  pState.dirty = false;
   $('preview-edit').classList.add('hidden');
   $('preview-mode-btn').classList.add('hidden');
+  $('preview-wrap-btn').classList.add('hidden');
+  $('preview-find-btn').classList.add('hidden');
   $('preview-save').classList.remove('hidden');
   $('preview-cancel-edit').classList.remove('hidden');
   updateNavButtons();
@@ -382,24 +672,50 @@ function enterEditMode() {
   body.innerHTML = `<textarea id="preview-editor-input" class="preview-editor" spellcheck="false"></textarea>`;
   const ta = $('preview-editor-input');
   ta.value = pState.rawText;
+  ta.addEventListener('input', () => {
+    pState.dirty = ta.value !== pState.rawText;
+  });
+  ta.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveEditedFile();
+    }
+  });
   ta.focus();
 }
 
-async function exitEditMode() {
+async function confirmDiscardIfDirty() {
+  if (!pState.editing || !pState.dirty) return true;
+  return showConfirm({
+    title: 'discard unsaved changes?',
+    message: 'your edits have not been saved yet.',
+    okText: 'discard',
+    icon: '⚠️',
+    danger: true,
+  });
+}
+
+async function exitEditMode(force = false) {
+  if (!force) {
+    const ok = await confirmDiscardIfDirty();
+    if (!ok) return false;
+  }
   pState.editing = false;
+  pState.dirty = false;
   $('preview-save').classList.add('hidden');
   $('preview-cancel-edit').classList.add('hidden');
   $('preview-edit').classList.remove('hidden');
   updateNavButtons();
   await renderTextView();
+  return true;
 }
 
 async function saveEditedFile() {
   const ta = $('preview-editor-input');
   if (!ta || !pState.key) return;
   const updatedText = ta.value;
-  const blob = new Blob([updatedText], { type: 'text/plain; charset=utf-8' });
-  if (blob.size === 0) {
+  const plainBytes = new TextEncoder().encode(updatedText);
+  if (plainBytes.byteLength === 0) {
     showToast('file cannot be empty', 'warning');
     return;
   }
@@ -409,25 +725,48 @@ async function saveEditedFile() {
   saveBtn.textContent = 'saving…';
 
   try {
+    let payloadBlob;
+    let requestContentType = '';
+
+    if (pState.isEncrypted) {
+      if (!pState.activePassphrase) throw new Error('Session passphrase missing');
+      const encBytes = await encryptBuffer(plainBytes.buffer, pState.activePassphrase);
+      payloadBlob = new Blob([encBytes], { type: 'application/octet-stream' });
+      requestContentType = 'application/octet-stream';
+    } else {
+      payloadBlob = new Blob([plainBytes], { type: 'application/octet-stream' });
+      requestContentType = '';
+    }
+
+    await api('/file/snapshot', {
+      method: 'POST',
+      body: JSON.stringify({ key: pState.key }),
+    }).catch(() => {});
+
     const presign = await api('/overwrite-url', {
       method: 'POST',
       body: JSON.stringify({
         key: pState.key,
-        size: blob.size,
-        content_type: 'text/plain; charset=utf-8',
+        size: payloadBlob.size,
+        content_type: requestContentType,
       }),
     });
+
     const putRes = await fetch(presign.url, {
       method: 'PUT',
       headers: { 'Content-Type': presign.content_type },
-      body: blob,
+      body: payloadBlob,
     });
     if (!putRes.ok) throw new Error(`Save failed (${putRes.status})`);
 
     pState.rawText = updatedText;
-    showToast('changes saved', 'success');
+    pState.dirty = false;
+    if (pState.isEncrypted && pState.decryptedFilename) {
+      pState.decryptedBlob = new Blob([plainBytes], { type: guessMimeFromName(pState.decryptedFilename) });
+    }
+    showToast(pState.isEncrypted ? 're-encrypted & saved' : 'changes saved', 'success');
     playSound('success');
-    await exitEditMode();
+    await exitEditMode(true);
     hooks.onSaved();
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message || 'Save failed', 'error');
@@ -438,9 +777,46 @@ async function saveEditedFile() {
   }
 }
 
+export function isPreviewFindOpen() {
+  return pState.findOpen;
+}
+
+export function openPreviewFind() {
+  if (!isPreviewOpen() || pState.editing || pState.rawText === null) return;
+  pState.findOpen = true;
+  $('preview-find-bar').classList.remove('hidden');
+  const inp = $('preview-find-input');
+  inp.value = pState.findQuery;
+  setTimeout(() => {
+    inp.focus();
+    inp.select();
+  }, 30);
+}
+
+export function closePreviewFind(rerender = true) {
+  if (!pState.findOpen) return;
+  pState.findOpen = false;
+  pState.findQuery = '';
+  $('preview-find-bar').classList.add('hidden');
+  $('preview-find-input').value = '';
+  clearFindMarks();
+  if (rerender && pState.rawText !== null && !pState.editing) {
+    renderTextView().catch(() => {});
+  }
+}
+
 export async function previewFile(key) {
+  if (pState.editing && pState.dirty) {
+    const ok = await confirmDiscardIfDirty();
+    if (!ok) return;
+  }
+
   if (pState.controller) {
     try { pState.controller.abort(); } catch (_) {}
+  }
+  if (pState.pdfRenderTask) {
+    try { pState.pdfRenderTask.cancel(); } catch (_) {}
+    pState.pdfRenderTask = null;
   }
   revokeAllBlobUrls();
 
@@ -453,10 +829,15 @@ export async function previewFile(key) {
   pState.rawText = null;
   pState.ext = '';
   pState.editing = false;
+  pState.dirty = false;
   pState.truncated = false;
+  pState.isEncrypted = isEncryptedKey(key);
+  pState.activePassphrase = null;
   pState.decryptedBlob = null;
   pState.decryptedFilename = null;
   pState.workbook = null;
+  pState.pdfUrl = null;
+  pState.pdfDoc = null;
 
   const modal = $('preview-modal');
   const body = $('preview-body');
@@ -487,27 +868,26 @@ export async function previewFile(key) {
       badge.classList.remove('hidden');
 
       const realName = baseDisplayName(key);
-      const pass = await promptPassphrase({
-        mode: 'decrypt',
+      body.innerHTML = '<div class="preview-loading"><div class="spinner-ring"></div><span>fetching encrypted file…</span></div>';
+      const resp = await fetch(data.url, { signal: controller.signal });
+      if (!resp.ok) throw new Error('Failed to fetch encrypted file');
+      const encBuf = await resp.arrayBuffer();
+      if (reqId !== pState.requestId || modal.classList.contains('hidden')) return;
+
+      const unlocked = await decryptWithSession(encBuf, realName, {
         title: 'unlock encrypted file',
         desc: `enter passphrase to decrypt "${realName}" in your browser.`,
         okText: 'unlock',
       });
-      if (!pass || reqId !== pState.requestId) {
+      if (!unlocked || reqId !== pState.requestId) {
         body.innerHTML = '<div class="empty-state"><div class="icon">🔒</div><p>file is locked</p><p class="hint">enter passphrase to view</p></div>';
         return;
       }
 
-      body.innerHTML = '<div class="preview-loading"><div class="spinner-ring"></div><span>decrypting locally…</span></div>';
-      const resp = await fetch(data.url, { signal: controller.signal });
-      if (!resp.ok) throw new Error('Failed to fetch encrypted file');
-      const encBuf = await resp.arrayBuffer();
-      const plainBuf = await decryptBuffer(encBuf, pass);
-      if (reqId !== pState.requestId) return;
-
+      pState.activePassphrase = unlocked.passphrase;
       badge.textContent = '🔓 unlocked';
       $('preview-title').textContent = realName;
-      await renderDecryptedBuffer(plainBuf, realName);
+      await renderDecryptedBuffer(unlocked.plainBuf, realName, reqId);
       playSound('success');
       return;
     }
@@ -548,9 +928,11 @@ export async function previewFile(key) {
       const ct = data.content_type || '';
       const url = data.url || '';
       if (ct.startsWith('image/')) {
-        body.innerHTML = `<img src="${escapeHtml(url)}" alt="${escapeHtml(displayName(key))}" loading="lazy">`;
+        renderImageViewer(url, displayName(key));
       } else if (ct === 'application/pdf') {
-        body.innerHTML = `<iframe src="${escapeHtml(url)}" title="PDF preview"></iframe>`;
+        const isMobile = window.innerWidth <= 720 || window.matchMedia('(pointer: coarse)').matches;
+        pState.pdfMode = isMobile ? 'pdfjs' : 'native';
+        await renderPdfView(url, reqId);
       } else if (ct.startsWith('video/')) {
         body.innerHTML = `<video src="${escapeHtml(url)}" controls playsinline preload="metadata"></video>`;
       } else if (ct.startsWith('audio/')) {
@@ -579,8 +961,12 @@ export async function previewFile(key) {
   }
 }
 
-export function navigatePreview(step) {
-  if (pState.editing || !pState.key) return;
+export async function navigatePreview(step) {
+  if (!pState.key) return;
+  if (pState.editing && pState.dirty) {
+    const ok = await confirmDiscardIfDirty();
+    if (!ok) return;
+  }
   const keys = hooks.getNavigableKeys();
   const idx = keys.indexOf(pState.key);
   if (idx === -1 || keys.length < 2) return;
@@ -589,13 +975,24 @@ export function navigatePreview(step) {
   previewFile(keys[nextIdx]);
 }
 
-export function closePreview() {
+export async function closePreview(force = false) {
   const modal = $('preview-modal');
   if (modal.classList.contains('hidden')) return;
+  if (!force && pState.editing && pState.dirty) {
+    const ok = await confirmDiscardIfDirty();
+    if (!ok) return;
+  }
+  if (document.fullscreenElement) {
+    try { await document.exitFullscreen(); } catch (_) {}
+  }
   pState.requestId++;
   if (pState.controller) {
     try { pState.controller.abort(); } catch (_) {}
     pState.controller = null;
+  }
+  if (pState.pdfRenderTask) {
+    try { pState.pdfRenderTask.cancel(); } catch (_) {}
+    pState.pdfRenderTask = null;
   }
   modal.classList.add('hidden');
   const body = $('preview-body');
@@ -607,9 +1004,17 @@ export function closePreview() {
   pState.rawText = null;
   pState.key = null;
   pState.editing = false;
+  pState.dirty = false;
+  pState.isEncrypted = false;
+  pState.activePassphrase = null;
   pState.decryptedBlob = null;
   pState.decryptedFilename = null;
   pState.workbook = null;
+  pState.pdfDoc = null;
+  pState.pdfUrl = null;
+  pState.findOpen = false;
+  pState.findQuery = '';
+  clearFindMarks();
   if (pState.cleanupFocus) pState.cleanupFocus();
   pState.cleanupFocus = null;
   if (state.lastFocused && document.contains(state.lastFocused)) {
@@ -632,18 +1037,125 @@ export function getCurrentPreviewKey() {
 export function initPreview(callbacks) {
   hooks = { ...hooks, ...callbacks };
 
-  $('preview-close').addEventListener('click', closePreview);
-  $('preview-modal').querySelector('[data-close-preview]').addEventListener('click', closePreview);
+  $('preview-close').addEventListener('click', () => closePreview(false));
+  $('preview-modal').querySelector('[data-close-preview]').addEventListener('click', () => closePreview(false));
   $('preview-prev').addEventListener('click', () => navigatePreview(-1));
   $('preview-next').addEventListener('click', () => navigatePreview(1));
   $('preview-edit').addEventListener('click', () => { playSound('pop'); enterEditMode(); });
-  $('preview-cancel-edit').addEventListener('click', () => { playSound('pop'); exitEditMode(); });
+  $('preview-cancel-edit').addEventListener('click', () => { playSound('pop'); exitEditMode(false); });
   $('preview-save').addEventListener('click', saveEditedFile);
+
+  $('preview-pin').addEventListener('click', async () => {
+    if (!pState.key) return;
+    playSound('pop');
+    await hooks.onTogglePin(pState.key);
+    refreshPreviewPinState();
+  });
+
+  $('preview-info').addEventListener('click', () => {
+    if (!pState.key) return;
+    playSound('pop');
+    hooks.onOpenInfo(pState.key);
+  });
 
   $('preview-mode-btn').addEventListener('click', async () => {
     pState.mode = pState.mode === 'rich' ? 'raw' : 'rich';
     playSound('pop');
     await renderTextView();
+  });
+
+  $('preview-wrap-btn').addEventListener('click', () => {
+    pState.wordWrap = !pState.wordWrap;
+    const wrap = $('preview-body').querySelector('.code-viewer-wrap');
+    if (wrap) wrap.classList.toggle('nowrap', !pState.wordWrap);
+    $('preview-wrap-btn').textContent = pState.wordWrap ? 'nowrap' : 'wrap';
+    playSound('pop');
+  });
+
+  $('preview-find-btn').addEventListener('click', () => {
+    playSound('pop');
+    if (pState.findOpen) closePreviewFind(true);
+    else openPreviewFind();
+  });
+
+  $('preview-find-close').addEventListener('click', () => {
+    playSound('pop');
+    closePreviewFind(true);
+  });
+
+  $('preview-find-input').addEventListener('input', (e) => {
+    pState.findQuery = e.target.value;
+    renderTextView().catch(() => {});
+  });
+
+  $('preview-find-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      activateFindHit(pState.findIndex + (e.shiftKey ? -1 : 1));
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closePreviewFind(true);
+    }
+  });
+
+  $('preview-find-prev').addEventListener('click', () => activateFindHit(pState.findIndex - 1));
+  $('preview-find-next').addEventListener('click', () => activateFindHit(pState.findIndex + 1));
+
+  $('img-zoom-in').addEventListener('click', () => {
+    pState.imgZoom = Math.min(4, Number((pState.imgZoom + 0.35).toFixed(2)));
+    applyImageTransform();
+    playSound('pop');
+  });
+  $('img-zoom-out').addEventListener('click', () => {
+    pState.imgZoom = Math.max(0.5, Number((pState.imgZoom - 0.35).toFixed(2)));
+    if (pState.imgZoom <= 1) {
+      pState.imgPanX = 0;
+      pState.imgPanY = 0;
+    }
+    applyImageTransform();
+    playSound('pop');
+  });
+  $('img-rotate').addEventListener('click', () => {
+    pState.imgRotate = (pState.imgRotate + 90) % 360;
+    applyImageTransform();
+    playSound('pop');
+  });
+  $('img-reset').addEventListener('click', () => {
+    resetImageTransform();
+    playSound('pop');
+  });
+  $('img-fullscreen').addEventListener('click', () => {
+    const stage = $('img-viewer-stage');
+    if (!stage) return;
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else stage.requestFullscreen?.().catch(() => {});
+  });
+
+  $('pdf-prev').addEventListener('click', () => {
+    playSound('pop');
+    renderPdfPage(pState.pdfPage - 1).catch(() => {});
+  });
+  $('pdf-next').addEventListener('click', () => {
+    playSound('pop');
+    renderPdfPage(pState.pdfPage + 1).catch(() => {});
+  });
+  $('pdf-zoom-in').addEventListener('click', () => {
+    pState.pdfScale = Math.min(2.6, Number((pState.pdfScale + 0.25).toFixed(2)));
+    playSound('pop');
+    renderPdfPage(pState.pdfPage).catch(() => {});
+  });
+  $('pdf-zoom-out').addEventListener('click', () => {
+    pState.pdfScale = Math.max(0.6, Number((pState.pdfScale - 0.25).toFixed(2)));
+    playSound('pop');
+    renderPdfPage(pState.pdfPage).catch(() => {});
+  });
+  $('pdf-native-toggle').addEventListener('click', () => {
+    if (!pState.pdfUrl) return;
+    pState.pdfMode = pState.pdfMode === 'pdfjs' ? 'native' : 'pdfjs';
+    playSound('pop');
+    renderPdfView(pState.pdfUrl, pState.requestId).catch((err) => {
+      showToast(err.message || 'PDF render failed', 'error');
+    });
   });
 
   $('preview-share').addEventListener('click', () => {

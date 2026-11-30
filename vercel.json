@@ -11,10 +11,13 @@
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
         "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
-        "Content-Security-Policy": "default-src 'self'; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https: blob:; frame-src https: data: blob:; object-src 'none'; base-uri 'self';"
+        "Content-Security-Policy": "default-src 'self'; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https: blob:; frame-src https: data: blob:; worker-src 'self' blob: https://cdnjs.cloudflare.com; child-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self';"
       },
       "continue": true
     },
+    { "src": "/manifest.json", "dest": "/api/index.py" },
+    { "src": "/sw.js", "dest": "/api/index.py" },
+    { "src": "/s/(.*)", "dest": "/api/index.py" },
     { "src": "/api/(.*)", "dest": "/api/index.py" },
     { "src": "/(.*)", "dest": "/public/$1" }
   ]

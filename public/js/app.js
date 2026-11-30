@@ -1,27 +1,36 @@
 import {
-  API, $, state, api, ICON_DL,
-  escapeHtml, escapeRegex, formatSize, relativeTime, splitKeyPath,
-  displayName, isEncryptedKey, getFileMeta, encodeKeyPath, debounce,
+  API, $, state, api, ICON_DL, STORAGE_QUOTA_BYTES,
+  escapeHtml, escapeRegex, formatSize, relativeTime, formatFullDate,
+  splitKeyPath, displayName, baseDisplayName, isEncryptedKey,
+  getFileMeta, getFileCategory, isPinned, getFileTags, getAllUniqueTags,
+  encodeKeyPath, debounce,
   playSound, applyMute, toggleSound, showToast, trapFocus, copyTextToClipboard,
   showConfirm, closeConfirm, showRename, closeRename,
   registerLogoutHandler, registerActiveTransferCheck,
   setAuthSession, clearAuthSession, recordUserActivity, ensureFreshToken,
 } from './api.js';
-import { closeCryptoModal } from './crypto.js';
+import {
+  closeCryptoModal, registerSessionKeyListener,
+  clearCachedPassphrase, computeSha256Hex,
+} from './crypto.js';
 import {
   extractDroppedEntries, extractInputFolderFiles,
   promptFolderChoice, closeFolderChoice,
   promptNewFolder, closeNewFolder,
   promptMoveTarget, closeMoveModal,
   getFolderViewItems, renderBreadcrumbs,
+  setInternalDragKeys, getInternalDragKeys, clearInternalDragKeys, isInternalDragActive,
 } from './folders.js';
 import {
   initUploads, enqueueUploadEntries, downloadAsZip,
-  abortAllTransfers, hasActiveTransfers,
+  downloadEncryptedSmart, toggleFileEncryption,
+  abortAllTransfers, hasActiveTransfers, closeConflictModal,
 } from './uploads.js';
 import {
   initPreview, previewFile, closePreview,
-  isPreviewOpen, isPreviewEditing, navigatePreview, getCurrentPreviewKey,
+  isPreviewOpen, isPreviewEditing, isPreviewFindOpen,
+  openPreviewFind, closePreviewFind, navigatePreview,
+  getCurrentPreviewKey, refreshPreviewPinState,
 } from './preview.js';
 
 const loginView = $('login-view');
@@ -68,9 +77,14 @@ const cpModal = $('command-palette');
 const cpInput = $('cp-input');
 const cpResults = $('cp-results');
 
+const globalDropOverlay = $('global-drop-overlay');
+const globalDropTarget = $('global-drop-target');
+
 let thumbObserver = null;
 let pendingThumbKeys = new Set();
 let thumbBatchTimer = null;
+let globalDragDepth = 0;
+let pendingSharedPayload = new URLSearchParams(window.location.search).get('shared') === '1';
 
 function setGreeting() {
   const heroGreeting = $('hero-greeting');
@@ -113,6 +127,21 @@ function toggleViewMode() {
   applyViewMode(state.viewMode === 'grid' ? 'list' : 'grid');
   playSound('pop');
   applyFilter();
+}
+
+function setUploadEncrypt(enabled) {
+  const val = Boolean(enabled);
+  const cb = $('upload-encrypt-toggle');
+  const btn = $('btn-encrypt-toolbar');
+  if (cb) cb.checked = val;
+  if (btn) {
+    btn.classList.toggle('active', val);
+    btn.setAttribute('aria-pressed', String(val));
+  }
+}
+
+function isUploadEncryptEnabled() {
+  return Boolean($('upload-encrypt-toggle')?.checked);
 }
 
 function initCustomCursor() {
@@ -272,17 +301,130 @@ function transitionView(callback) {
 }
 
 function closeAllModals() {
-  closePreview();
+  closePreview(true);
   closeConfirm(false);
   closeRename(null);
   closeFolderChoice(null);
   closeNewFolder(null);
   closeMoveModal(null);
   closeCryptoModal(null);
+  closeConflictModal({ action: 'skip', applyAll: false });
   closeNoteModal();
   closeShareModal();
+  closeStorageModal();
+  closeInfoModal();
   cpModal.classList.add('hidden');
   cpInput.value = '';
+  globalDragDepth = 0;
+  globalDropOverlay?.classList.add('hidden');
+}
+
+function updateSharesBadge() {
+  const count = Array.isArray(state.meta?.shares) ? state.meta.shares.length : 0;
+  const badge = $('shares-badge');
+  if (badge) {
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count === 0);
+  }
+  const activeCountEl = $('share-active-count');
+  if (activeCountEl) activeCountEl.textContent = String(count);
+}
+
+function updateQuotaUI(activeBytes, trashBytes, versionsBytes) {
+  const totalUsed = activeBytes + trashBytes + versionsBytes;
+  const pct = Math.min(100, (totalUsed / STORAGE_QUOTA_BYTES) * 100);
+  const activePct = Math.min(100, (activeBytes / STORAGE_QUOTA_BYTES) * 100);
+  const trashPct = Math.min(100 - activePct, (trashBytes / STORAGE_QUOTA_BYTES) * 100);
+  const verPct = Math.min(100 - activePct - trashPct, (versionsBytes / STORAGE_QUOTA_BYTES) * 100);
+
+  const labelEl = $('stat-quota-text');
+  if (labelEl) {
+    const pctText = pct > 0 && pct < 0.1 ? '<0.1%' : `${pct.toFixed(1)}%`;
+    labelEl.textContent = `${pctText} of 10 GB`;
+  }
+
+  const barA = $('quota-bar-active');
+  const barT = $('quota-bar-trash');
+  const barV = $('quota-bar-versions');
+  if (barA) barA.style.width = `${activePct}%`;
+  if (barT) barT.style.width = `${trashPct}%`;
+  if (barV) barV.style.width = `${verPct}%`;
+
+  const trashSizeChip = $('trash-size-chip');
+  if (trashSizeChip) trashSizeChip.textContent = formatSize(trashBytes);
+}
+
+function renderTagFilterRow() {
+  const row = $('tag-filter-row');
+  if (!row) return;
+  if (state.trashMode) {
+    row.classList.add('hidden');
+    return;
+  }
+  const tags = getAllUniqueTags();
+  if (!tags.length) {
+    if (state.activeTag) state.activeTag = null;
+    row.classList.add('hidden');
+    row.innerHTML = '';
+    return;
+  }
+  if (state.activeTag && !tags.some((t) => t.tag === state.activeTag)) {
+    state.activeTag = null;
+  }
+  row.classList.remove('hidden');
+  row.innerHTML = tags.map((t) => `
+    <button type="button" class="tag-pill${state.activeTag === t.tag ? ' active' : ''} cursor-magnetic" data-tag="${escapeHtml(t.tag)}">
+      <span>#${escapeHtml(t.tag)}</span>
+      <span>${t.count}</span>
+    </button>
+  `).join('');
+}
+
+async function consumeSharedTargetPayload() {
+  if (!pendingSharedPayload) return;
+  pendingSharedPayload = false;
+  try {
+    window.history.replaceState(null, '', '/');
+  } catch (_) {}
+
+  if (!('caches' in window)) return;
+  try {
+    const cache = await caches.open('gv-share-v1');
+    const manifestRes = await cache.match('/__shared_manifest');
+    if (!manifestRes) return;
+    const payload = await manifestRes.json();
+    await cache.delete('/__shared_manifest');
+
+    const files = [];
+    for (const item of payload.files || []) {
+      const fRes = await cache.match(item.key);
+      if (!fRes) continue;
+      const blob = await fRes.blob();
+      await cache.delete(item.key);
+      files.push({
+        file: new File([blob], item.name || 'shared_file', { type: item.type || blob.type || 'application/octet-stream' }),
+        relativePath: item.name || 'shared_file',
+      });
+    }
+
+    if (files.length) {
+      showToast(`importing ${files.length} shared ${files.length === 1 ? 'file' : 'files'}…`, 'info');
+      await enqueueUploadEntries(files, {
+        targetFolder: state.currentFolder,
+        mode: 'flat',
+        encrypt: isUploadEncryptEnabled(),
+      });
+    }
+
+    const combined = [payload.title, payload.text, payload.url].filter(Boolean).join('\n\n').trim();
+    if (combined) {
+      openNoteModal({
+        filename: suggestFilenameForText(combined),
+        content: combined,
+      });
+      showToast('shared content ready to save', 'info');
+    }
+  } catch (_) {}
 }
 
 function showApp() {
@@ -294,6 +436,8 @@ function showApp() {
   state.currentFolder = '';
   state.trashMode = false;
   state.filterType = 'all';
+  state.activeTag = null;
+  state.kbIndex = -1;
   state.selectedKeys.clear();
   state.busyKeys.clear();
   updateFilterPillUI();
@@ -303,11 +447,13 @@ function showApp() {
   stashSearchClear.classList.add('hidden');
   stashSearchWrap.classList.remove('has-query');
   setGreeting();
-  loadFiles();
+  loadFiles().then(() => consumeSharedTargetPayload());
 }
 
 function doLogout(message = '', instant = false) {
   clearAuthSession();
+  clearCachedPassphrase();
+  clearInternalDragKeys();
   abortAllTransfers();
   closeAllModals();
   state.thumbCache.clear();
@@ -331,14 +477,23 @@ function doLogout(message = '', instant = false) {
   state.files = [];
   state.folders = [];
   state.trash = [];
+  state.trashSize = 0;
+  state.versionsSize = 0;
+  state.meta = { pinned: [], tags: {}, notes: {}, shares: [], activity: [] };
   state.filteredFiles = [];
   state.visibleFolders = [];
   state.selectedKeys.clear();
   state.busyKeys.clear();
   state.currentFolder = '';
   state.trashMode = false;
+  state.activeTag = null;
+  state.kbIndex = -1;
   state.listLoaded = false;
+  state.lastListFetch = 0;
   updateBulkBar();
+  updateSharesBadge();
+  updateQuotaUI(0, 0, 0);
+  renderTagFilterRow();
   statCount.textContent = '0';
   statSize.textContent = '0 B';
   countChip.textContent = '';
@@ -370,6 +525,7 @@ function renderSkeleton(count = 3) {
 async function loadFiles(showSkeleton = true) {
   if (state.loadingFiles) return;
   state.loadingFiles = true;
+  state.lastListFetch = Date.now();
   if (showSkeleton) renderSkeleton();
 
   try {
@@ -377,7 +533,17 @@ async function loadFiles(showSkeleton = true) {
     state.files = Array.isArray(data.files) ? data.files : [];
     state.folders = Array.isArray(data.folders) ? data.folders : [];
     state.trash = Array.isArray(data.trash) ? data.trash : [];
+    state.trashSize = Number(data.trash_size) || 0;
+    state.versionsSize = Number(data.versions_size) || 0;
+    state.meta = {
+      pinned: Array.isArray(data.meta?.pinned) ? data.meta.pinned : [],
+      tags: data.meta?.tags && typeof data.meta.tags === 'object' ? data.meta.tags : {},
+      notes: data.meta?.notes && typeof data.meta.notes === 'object' ? data.meta.notes : {},
+      shares: Array.isArray(data.meta?.shares) ? data.meta.shares : [],
+      activity: Array.isArray(data.meta?.activity) ? data.meta.activity : [],
+    };
     state.listLoaded = true;
+    state.lastListFetch = Date.now();
 
     if (state.currentFolder && !state.folders.includes(state.currentFolder)) {
       const stillHasFiles = state.files.some((f) => f.key.startsWith(state.currentFolder + '/'));
@@ -393,8 +559,9 @@ async function loadFiles(showSkeleton = true) {
       if (!validKeys.has(k)) state.selectedKeys.delete(k);
     }
 
+    const totalBytes = Number(data.total_size) || 0;
     const newCount = Number.isFinite(data.count) ? data.count : state.files.length;
-    const newSize = formatSize(Number(data.total_size) || 0);
+    const newSize = formatSize(totalBytes);
     if (statCount.textContent !== String(newCount)) {
       statCount.textContent = newCount;
       statCount.classList.add('bump');
@@ -406,12 +573,17 @@ async function loadFiles(showSkeleton = true) {
       setTimeout(() => statSize.classList.remove('bump'), 500);
     }
 
+    updateQuotaUI(totalBytes, state.trashSize, state.versionsSize);
+    updateSharesBadge();
+
     const badge = $('trash-badge');
     const trashCount = state.trash.length;
     badge.textContent = String(trashCount);
     badge.classList.toggle('hidden', trashCount === 0);
 
+    renderTagFilterRow();
     applyFilter();
+    refreshPreviewPinState();
   } catch (err) {
     if (err.message === 'Unauthorized') return;
     destroyTiltIn(filesList);
@@ -444,10 +616,11 @@ function updateTrashUI() {
   bulkMove.classList.toggle('hidden', state.trashMode);
   bulkRestore.classList.toggle('hidden', !state.trashMode);
   bulkDelete.textContent = state.trashMode ? 'delete forever' : 'delete';
+  renderTagFilterRow();
 }
 
 function highlightMatch(text, query) {
-  if (!query) return escapeHtml(text);
+  if (!query || query.startsWith('#')) return escapeHtml(text);
   const re = new RegExp(`(${escapeRegex(query)})`, 'ig');
   return escapeHtml(text).replace(re, '<mark>$1</mark>');
 }
@@ -563,18 +736,37 @@ function setupGridThumbnails() {
   imgs.forEach((img) => thumbObserver.observe(img));
 }
 
-function applyFilter() {
-  renderBreadcrumbs($('breadcrumb-bar'), state.currentFolder, state.trashMode, (folder) => {
-    state.currentFolder = folder;
-    state.selectedKeys.clear();
-    applyFilter();
+function applyKbHighlight() {
+  const rows = Array.from(filesList.querySelectorAll('.file-row'));
+  rows.forEach((row, idx) => {
+    const focused = idx === state.kbIndex;
+    row.classList.toggle('kb-focused', focused);
+    if (focused) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   });
+}
+
+function applyFilter() {
+  state.kbIndex = -1;
+  renderBreadcrumbs(
+    $('breadcrumb-bar'),
+    state.currentFolder,
+    state.trashMode,
+    (folder) => {
+      state.currentFolder = folder;
+      state.selectedKeys.clear();
+      applyFilter();
+    },
+    (keys, targetFolder) => moveFilesAction(keys, targetFolder),
+  );
 
   const q = state.query.toLowerCase().trim();
 
   if (state.trashMode) {
     const items = q
-      ? state.trash.filter((t) => displayName(t.original_key).toLowerCase().includes(q))
+      ? state.trash.filter((t) => {
+        const label = t.is_folder ? t.folder_path : displayName(t.original_key);
+        return label.toLowerCase().includes(q);
+      })
       : state.trash.slice();
     state.visibleFolders = [];
     state.filteredFiles = items;
@@ -590,6 +782,7 @@ function applyFilter() {
     q,
     state.filterType,
     state.sortBy,
+    state.activeTag,
   );
   state.visibleFolders = subfolders;
   state.filteredFiles = files;
@@ -616,24 +809,28 @@ function renderTrashItems(items, query) {
   const nowSec = Math.floor(Date.now() / 1000);
 
   filesList.innerHTML = items.map((t, i) => {
-    const name = displayName(t.original_key);
-    const { folder } = splitKeyPath(t.original_key);
-    const meta = getFileMeta(name);
+    const isFolder = Boolean(t.is_folder);
+    const name = isFolder ? (t.folder_path.split('/').pop() || t.folder_path) : displayName(t.original_key);
+    const parentLoc = isFolder
+      ? (t.folder_path.includes('/') ? t.folder_path.slice(0, t.folder_path.lastIndexOf('/')) : 'root')
+      : (splitKeyPath(t.original_key).folder || 'root');
+    const meta = isFolder ? { icon: '📁', cls: 'file-icon-folder' } : getFileMeta(name);
+    const sizeLabel = isFolder ? 'empty folder' : formatSize(t.size);
     const daysLeft = Math.max(1, Math.ceil((t.expires_at - nowSec) / 86400));
     const isSelected = state.selectedKeys.has(t.trash_key);
     const isBusy = state.busyKeys.has(t.trash_key);
     const delay = Math.min(i * 25, 300);
 
     return `
-      <div class="file-row${isSelected ? ' selected' : ''}${isBusy ? ' busy' : ''}" data-key="${escapeHtml(t.trash_key)}" style="animation-delay:${delay}ms">
+      <div class="file-row${isSelected ? ' selected' : ''}${isBusy ? ' busy' : ''}" tabindex="0" data-key="${escapeHtml(t.trash_key)}" style="animation-delay:${delay}ms">
         <input type="checkbox" class="file-check" aria-label="Select ${escapeHtml(name)}"${isSelected ? ' checked' : ''}>
         <div class="file-icon-wrap ${meta.cls}">${meta.icon}</div>
         <div class="file-info">
           <span class="file-name" title="${escapeHtml(name)}">${highlightMatch(name, query)}</span>
           <span class="file-meta">
-            <span>${formatSize(t.size)}</span>
+            <span>${escapeHtml(sizeLabel)}</span>
             <span class="file-meta-dot"></span>
-            <span>${escapeHtml(folder ? `${folder}/` : 'root')}</span>
+            <span>${escapeHtml(parentLoc === 'root' ? 'root' : `${parentLoc}/`)}</span>
             <span class="file-meta-dot"></span>
             <span>${daysLeft}d left</span>
           </span>
@@ -657,19 +854,19 @@ function renderStashItems(subfolders, files, query) {
   const totalItems = subfolders.length + files.length;
   if (!totalItems) {
     countChip.textContent = '';
-    if (query || state.filterType !== 'all') {
+    if (query || state.filterType !== 'all' || state.activeTag) {
       filesList.innerHTML = `
         <div class="empty-state">
           <div class="icon">🔍</div>
           <p>no matching files</p>
-          <p class="hint">try clearing search or filter</p>
+          <p class="hint">try clearing search, filter, or tag</p>
         </div>`;
     } else {
       filesList.innerHTML = `
         <div class="empty-state">
           <div class="icon">🌌</div>
           <p>${state.currentFolder ? 'this folder is empty' : 'nothing here yet'}</p>
-          <p class="hint">drop files or folders to get started ✨</p>
+          <p class="hint">drop files or folders anywhere to get started ✨</p>
         </div>`;
     }
     return;
@@ -688,7 +885,7 @@ function renderStashItems(subfolders, files, query) {
     const countText = `${dir.fileCount} ${dir.fileCount === 1 ? 'file' : 'files'}`;
     if (isGrid) {
       return `
-        <div class="file-row folder-row${isBusy ? ' busy' : ''}" data-folder-path="${escapeHtml(dir.path)}" style="animation-delay:${delay}ms">
+        <div class="file-row folder-row${isBusy ? ' busy' : ''}" tabindex="0" data-folder-path="${escapeHtml(dir.path)}" style="animation-delay:${delay}ms">
           <div class="grid-thumb-box file-icon-folder">📁</div>
           <div class="file-info">
             <span class="file-name" title="${escapeHtml(dir.name)}">${escapeHtml(dir.name)}</span>
@@ -706,7 +903,7 @@ function renderStashItems(subfolders, files, query) {
         </div>`;
     }
     return `
-      <div class="file-row folder-row${isBusy ? ' busy' : ''}" data-folder-path="${escapeHtml(dir.path)}" style="animation-delay:${delay}ms">
+      <div class="file-row folder-row${isBusy ? ' busy' : ''}" tabindex="0" data-folder-path="${escapeHtml(dir.path)}" style="animation-delay:${delay}ms">
         <div class="file-icon-wrap file-icon-folder">📁</div>
         <div class="file-info">
           <span class="file-name" title="${escapeHtml(dir.name)}">${escapeHtml(dir.name)}</span>
@@ -733,13 +930,19 @@ function renderStashItems(subfolders, files, query) {
     const { folder } = splitKeyPath(f.key);
     const meta = getFileMeta(name);
     const encrypted = isEncryptedKey(f.key);
+    const pinned = isPinned(f.key);
+    const tags = getFileTags(f.key);
     const sizeStr = formatSize(Number(f.size) || 0);
     const timeStr = relativeTime(f.last_modified);
     const delay = Math.min((subfolders.length + i) * 25, 320);
-    const nameHtml = highlightMatch(name, query) + (encrypted ? '<span class="file-badge-lock">AES</span>' : '');
+    const tagsHtml = tags.slice(0, 3).map((t) => `<span class="file-tag-chip">#${escapeHtml(t)}</span>`).join('');
+    const nameHtml = (pinned ? '<span class="file-badge-pin" title="Pinned">★</span>' : '')
+      + highlightMatch(name, query)
+      + (encrypted ? '<span class="file-badge-lock">AES</span>' : '')
+      + tagsHtml;
     const isSelected = state.selectedKeys.has(f.key);
     const isBusy = state.busyKeys.has(f.key);
-    const showPath = Boolean(query || state.filterType !== 'all') && folder && folder !== state.currentFolder;
+    const showPath = Boolean(query || state.filterType !== 'all' || state.activeTag) && folder && folder !== state.currentFolder;
     const isImgThumb = isGrid && !encrypted && meta.type === 'image' && !name.toLowerCase().endsWith('.svg');
 
     const actionsHtml = `
@@ -747,10 +950,16 @@ function renderStashItems(subfolders, files, query) {
         <button type="button" class="view-btn" title="preview" aria-label="Preview ${escapeHtml(name)}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
         </button>
-        <button type="button" class="dl-btn" title="download" aria-label="Download ${escapeHtml(name)}">${ICON_DL}</button>
+        <button type="button" class="dl-btn" title="${encrypted ? 'decrypt & download' : 'download'}" aria-label="Download ${escapeHtml(name)}">${ICON_DL}</button>
+        <button type="button" class="pin-btn${pinned ? ' pinned' : ''}" title="${pinned ? 'unpin' : 'pin'}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(name)}">
+          <svg viewBox="0 0 24 24" fill="${pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+        </button>
         ${!encrypted ? `<button type="button" class="share-btn" title="ghost link" aria-label="Share ${escapeHtml(name)}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
         </button>` : ''}
+        <button type="button" class="info-btn" title="details, tags & versions" aria-label="Info for ${escapeHtml(name)}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        </button>
         <button type="button" class="move-btn" title="move" aria-label="Move ${escapeHtml(name)}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M12 10v6"/><path d="m15 13-3-3-3 3"/></svg>
         </button>
@@ -764,7 +973,7 @@ function renderStashItems(subfolders, files, query) {
 
     if (isGrid) {
       return `
-        <div class="file-row${isSelected ? ' selected' : ''}${isBusy ? ' busy' : ''}" data-key="${escapeHtml(f.key)}" style="animation-delay:${delay}ms">
+        <div class="file-row${isSelected ? ' selected' : ''}${isBusy ? ' busy' : ''}" tabindex="0" draggable="true" data-key="${escapeHtml(f.key)}" style="animation-delay:${delay}ms">
           <div class="grid-thumb-box ${meta.cls}" data-open-preview>
             <input type="checkbox" class="file-check" aria-label="Select ${escapeHtml(name)}"${isSelected ? ' checked' : ''}>
             <span class="grid-thumb-fallback">${meta.icon}</span>
@@ -783,7 +992,7 @@ function renderStashItems(subfolders, files, query) {
     }
 
     return `
-      <div class="file-row${isSelected ? ' selected' : ''}${isBusy ? ' busy' : ''}" data-key="${escapeHtml(f.key)}" style="animation-delay:${delay}ms">
+      <div class="file-row${isSelected ? ' selected' : ''}${isBusy ? ' busy' : ''}" tabindex="0" draggable="true" data-key="${escapeHtml(f.key)}" style="animation-delay:${delay}ms">
         <input type="checkbox" class="file-check" aria-label="Select ${escapeHtml(name)}"${isSelected ? ' checked' : ''}>
         <div class="file-icon-wrap ${meta.cls}">${meta.icon}</div>
         <div class="file-info">
@@ -805,18 +1014,35 @@ function renderStashItems(subfolders, files, query) {
   setupGridThumbnails();
 }
 
-async function downloadFile(key) {
+async function downloadFile(key, raw = false) {
   setRowBusy(key, true);
   try {
-    const data = await api(`/download/${encodeKeyPath(key)}`);
-    if (!data || !data.url) throw new Error('Download link unavailable');
-    const a = document.createElement('a');
-    a.href = data.url;
-    a.rel = 'noopener';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    showToast(`downloading ${displayName(key)}`, 'success');
+    await downloadEncryptedSmart(key, { raw });
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast(err.message, 'error');
+  } finally {
+    setRowBusy(key, false);
+  }
+}
+
+async function togglePinAction(key) {
+  const nextPinned = !isPinned(key);
+  setRowBusy(key, true);
+  try {
+    await api('/meta/pin', {
+      method: 'POST',
+      body: JSON.stringify({ key, pinned: nextPinned }),
+    });
+    if (nextPinned) {
+      if (!state.meta.pinned.includes(key)) state.meta.pinned.unshift(key);
+    } else {
+      state.meta.pinned = state.meta.pinned.filter((k) => k !== key);
+    }
+    showToast(nextPinned ? 'file pinned ★' : 'unpinned', 'success');
+    playSound('success');
+    applyFilter();
+    refreshPreviewPinState();
+    if (infoKey === key) renderInfoModalContent();
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
   } finally {
@@ -842,7 +1068,8 @@ async function deleteFile(key) {
     state.selectedKeys.delete(key);
     showToast(`${name} moved to trash`, 'success');
     playSound('success');
-    if (getCurrentPreviewKey() === key) closePreview();
+    if (getCurrentPreviewKey() === key) closePreview(true);
+    if (infoKey === key) closeInfoModal();
     await loadFiles(false);
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
@@ -882,25 +1109,34 @@ async function renameFile(key) {
   }
 }
 
-async function moveFilesAction(keys) {
+async function moveFilesAction(keys, presetTarget = undefined) {
   if (!keys.length) return;
-  const target = await promptMoveTarget(state.folders, state.currentFolder, keys.length);
+  const target = presetTarget !== undefined
+    ? presetTarget
+    : await promptMoveTarget(state.folders, state.currentFolder, keys.length);
   if (target === null) return;
 
-  keys.forEach((k) => setRowBusy(k, true));
+  const movable = keys.filter((k) => splitKeyPath(k).folder !== target);
+  if (!movable.length) {
+    showToast('already in that folder', 'info');
+    return;
+  }
+
+  movable.forEach((k) => setRowBusy(k, true));
   try {
     const res = await api('/move', {
       method: 'POST',
-      body: JSON.stringify({ keys, target_folder: target }),
+      body: JSON.stringify({ keys: movable, target_folder: target }),
     });
-    keys.forEach((k) => state.selectedKeys.delete(k));
-    showToast(`moved ${res.count || keys.length} ${(res.count || keys.length) === 1 ? 'file' : 'files'}`, 'success');
+    movable.forEach((k) => state.selectedKeys.delete(k));
+    const count = res.count || movable.length;
+    showToast(`moved ${count} ${count === 1 ? 'file' : 'files'} to ${target || 'root'}`, 'success');
     playSound('success');
     await loadFiles(false);
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
   } finally {
-    keys.forEach((k) => setRowBusy(k, false));
+    movable.forEach((k) => setRowBusy(k, false));
     updateBulkBar();
   }
 }
@@ -958,7 +1194,7 @@ async function deleteFolderAction(folderPath) {
   playSound('delete');
   const ok = await showConfirm({
     title: `delete folder "${name}"?`,
-    message: 'all files inside will be moved to trash for 7 days.',
+    message: 'folder contents will be moved to trash for 7 days.',
     okText: 'move to trash',
     icon: '🗑️',
     danger: true,
@@ -1042,17 +1278,35 @@ async function permanentDeleteTrashAction(trashKeys, emptyAll = false) {
   }
 }
 
+function suggestFilenameForText(text) {
+  const trimmed = String(text || '').trim();
+  const ts = new Date().toISOString().slice(0, 16).replace('T', '_').replace(':', '-');
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      JSON.parse(trimmed);
+      return `snippet_${ts}.json`;
+    } catch (_) {}
+  }
+  if (/^https?:\/\/\S+$/i.test(trimmed)) {
+    return `link_${ts}.txt`;
+  }
+  return `note_${ts}.md`;
+}
+
 let noteCleanup = null;
 
-function openNoteModal() {
+function openNoteModal(prefill = {}) {
   const modal = $('note-modal');
   state.lastFocused = document.activeElement;
-  $('note-filename').value = '';
-  $('note-content').value = '';
-  $('note-encrypt').checked = $('upload-encrypt-toggle').checked;
+  $('note-filename').value = prefill.filename || '';
+  $('note-content').value = prefill.content || '';
+  $('note-encrypt').checked = isUploadEncryptEnabled();
   modal.classList.remove('hidden');
   noteCleanup = trapFocus(modal);
-  setTimeout(() => $('note-filename').focus(), 60);
+  setTimeout(() => {
+    if (prefill.content) $('note-filename').select();
+    $('note-filename').focus();
+  }, 60);
 }
 
 function closeNoteModal() {
@@ -1070,8 +1324,7 @@ async function saveNoteModal() {
   let filename = $('note-filename').value.trim();
   const content = $('note-content').value;
   if (!filename) {
-    const ts = new Date().toISOString().slice(0, 16).replace('T', '_').replace(':', '-');
-    filename = `note_${ts}.md`;
+    filename = suggestFilenameForText(content);
   }
   if (/[\\/]/.test(filename)) {
     showToast('filename cannot contain slashes', 'error');
@@ -1096,21 +1349,105 @@ let shareKey = null;
 let shareTtl = 3600;
 let shareCleanup = null;
 
-function openShareModal(key) {
+function switchShareTab(tab) {
+  const isNew = tab === 'new' && Boolean(shareKey);
+  $('share-tab-new').classList.toggle('active', isNew);
+  $('share-tab-active').classList.toggle('active', !isNew);
+  $('share-panel-new').classList.toggle('hidden', !isNew);
+  $('share-panel-active').classList.toggle('hidden', isNew);
+  if (!isNew) renderActiveSharesList();
+}
+
+function renderActiveSharesList() {
+  const listEl = $('share-active-list');
+  const shares = state.meta?.shares || [];
+  updateSharesBadge();
+
+  if (!shares.length) {
+    listEl.innerHTML = '<div class="empty-state" style="padding:32px 12px;"><div class="icon">🔗</div><p>no active ghost links</p><p class="hint">create one from any file</p></div>';
+    return;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  listEl.innerHTML = shares.map((s) => {
+    const remSec = Math.max(0, s.expires_at - nowSec);
+    const remLabel = remSec >= 86400
+      ? `${Math.ceil(remSec / 86400)}d left`
+      : remSec >= 3600
+        ? `${Math.ceil(remSec / 3600)}h left`
+        : `${Math.max(1, Math.ceil(remSec / 60))}m left`;
+    const flags = [
+      remLabel,
+      s.burn_after_read ? '🔥 burn' : `${s.downloads || 0} dl`,
+      s.has_password ? '🔑 pw' : '',
+    ].filter(Boolean).join(' · ');
+
+    return `
+      <div class="share-active-item" data-share-id="${escapeHtml(s.id)}">
+        <div class="share-active-meta">
+          <div class="share-active-name" title="${escapeHtml(s.filename)}">${escapeHtml(s.filename)}</div>
+          <div class="share-active-sub">${escapeHtml(flags)}</div>
+        </div>
+        <div class="share-active-btns">
+          <button type="button" class="btn-ghost bulk-btn share-item-copy cursor-magnetic" data-url="${escapeHtml(s.url)}">copy</button>
+          <button type="button" class="btn-danger bulk-btn share-item-revoke cursor-magnetic" data-id="${escapeHtml(s.id)}">revoke</button>
+        </div>
+      </div>`;
+  }).join('');
+
+  listEl.querySelectorAll('.share-item-copy').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await copyTextToClipboard(btn.dataset.url || '').catch(() => {});
+      showToast('link copied', 'success');
+      playSound('pop');
+    });
+  });
+
+  listEl.querySelectorAll('.share-item-revoke').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.id;
+      if (!id) return;
+      btn.disabled = true;
+      btn.textContent = '…';
+      try {
+        await api(`/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        state.meta.shares = state.meta.shares.filter((s) => s.id !== id);
+        renderActiveSharesList();
+        showToast('ghost link revoked', 'success');
+        playSound('delete');
+      } catch (err) {
+        if (err.message !== 'Unauthorized') showToast(err.message, 'error');
+        btn.disabled = false;
+        btn.textContent = 'revoke';
+      }
+    });
+  });
+}
+
+function openShareModal(key = null, defaultTab = 'new') {
   shareKey = key;
   shareTtl = 3600;
   const modal = $('share-modal');
   state.lastFocused = document.activeElement;
-  $('share-filename').textContent = displayName(key);
+  $('share-tab-new').classList.toggle('hidden', !key);
+  $('share-filename').textContent = key ? displayName(key) : '';
+  $('share-burn-toggle').checked = false;
+  $('share-password-input').value = '';
   $('share-result-wrap').classList.add('hidden');
   $('share-url-input').value = '';
-  $('share-expiry-note').textContent = 'anyone with the link can download this file until it expires';
+  $('share-expiry-note').textContent = 'clean revocable link — hides storage bucket URL';
   $('share-ttl-pills').querySelectorAll('.ttl-pill').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.ttl) === shareTtl);
   });
+
+  updateSharesBadge();
+  switchShareTab(key && defaultTab === 'new' ? 'new' : 'active');
   modal.classList.remove('hidden');
   shareCleanup = trapFocus(modal);
-  setTimeout(() => $('share-generate-btn').focus(), 60);
+  setTimeout(() => {
+    if (key && defaultTab === 'new') $('share-generate-btn').focus();
+    else $('share-close-active').focus();
+  }, 60);
 }
 
 function closeShareModal() {
@@ -1128,18 +1465,40 @@ function closeShareModal() {
 async function generateShareLink() {
   if (!shareKey) return;
   const btn = $('share-generate-btn');
+  const burn = Boolean($('share-burn-toggle').checked);
+  const password = $('share-password-input').value.trim();
   btn.disabled = true;
   btn.textContent = 'generating…';
   try {
     const res = await api('/share', {
       method: 'POST',
-      body: JSON.stringify({ key: shareKey, expires_in: shareTtl }),
+      body: JSON.stringify({
+        key: shareKey,
+        expires_in: shareTtl,
+        burn_after_read: burn,
+        password,
+      }),
     });
     $('share-url-input').value = res.url;
     $('share-result-wrap').classList.remove('hidden');
     const mins = Math.round(shareTtl / 60);
-    const label = mins >= 60 ? `${mins / 60}h` : `${mins}m`;
-    $('share-expiry-note').textContent = `link active for ${label} · direct download`;
+    const label = mins >= 1440 ? `${Math.round(mins / 1440)}d` : mins >= 60 ? `${Math.round(mins / 60)}h` : `${mins}m`;
+    const extras = [burn ? 'burns after 1 download' : '', password ? 'password locked' : ''].filter(Boolean).join(' · ');
+    $('share-expiry-note').textContent = `active for ${label}${extras ? ` · ${extras}` : ''}`;
+
+    state.meta.shares.unshift({
+      id: res.id,
+      url: res.url,
+      key: shareKey,
+      filename: res.filename,
+      created_at: Math.floor(Date.now() / 1000),
+      expires_at: res.expires_at,
+      burn_after_read: res.burn_after_read,
+      has_password: res.has_password,
+      downloads: 0,
+    });
+    updateSharesBadge();
+
     await copyTextToClipboard(res.url).catch(() => {});
     showToast('ghost link copied to clipboard', 'success');
     playSound('success');
@@ -1151,14 +1510,280 @@ async function generateShareLink() {
   }
 }
 
-async function handleFolderEntries(entries) {
+let storageCleanup = null;
+
+function switchStorageTab(tab) {
+  const isOverview = tab === 'overview';
+  $('storage-tab-overview').classList.toggle('active', isOverview);
+  $('storage-tab-activity').classList.toggle('active', !isOverview);
+  $('storage-panel-overview').classList.toggle('hidden', !isOverview);
+  $('storage-panel-activity').classList.toggle('hidden', isOverview);
+}
+
+function renderStorageModalContent() {
+  const activeBytes = state.files.reduce((acc, f) => acc + (Number(f.size) || 0), 0);
+  const trashBytes = state.trashSize || 0;
+  const verBytes = state.versionsSize || 0;
+  const totalBytes = activeBytes + trashBytes + verBytes;
+  const pct = Math.min(100, (totalBytes / STORAGE_QUOTA_BYTES) * 100);
+  const activePct = Math.min(100, (activeBytes / STORAGE_QUOTA_BYTES) * 100);
+  const trashPct = Math.min(100 - activePct, (trashBytes / STORAGE_QUOTA_BYTES) * 100);
+  const verPct = Math.min(100 - activePct - trashPct, (verBytes / STORAGE_QUOTA_BYTES) * 100);
+
+  $('storage-summary-text').textContent = `${formatSize(totalBytes)} / 10 GB`;
+  $('storage-summary-pct').textContent = pct > 0 && pct < 0.1 ? '<0.1%' : `${pct.toFixed(1)}%`;
+  $('storage-modal-bar-active').style.width = `${activePct}%`;
+  $('storage-modal-bar-trash').style.width = `${trashPct}%`;
+  $('storage-modal-bar-versions').style.width = `${verPct}%`;
+
+  $('storage-legend').innerHTML = `
+    <span><span class="legend-dot" style="background:var(--violet)"></span>active: ${formatSize(activeBytes)}</span>
+    <span><span class="legend-dot" style="background:var(--danger)"></span>trash: ${formatSize(trashBytes)}</span>
+    <span><span class="legend-dot" style="background:var(--warning)"></span>snapshots: ${formatSize(verBytes)}</span>
+  `;
+
+  const catTotals = { image: 0, code: 0, doc: 0, media: 0, encrypted: 0, other: 0 };
+  for (const f of state.files) {
+    const cat = getFileCategory(f.key);
+    catTotals[cat] = (catTotals[cat] || 0) + (Number(f.size) || 0);
+  }
+  const catLabels = {
+    image: '🖼️ images',
+    code: '💻 code',
+    doc: '📝 docs',
+    media: '🎬 media',
+    encrypted: '🔒 encrypted',
+    other: '📄 other',
+  };
+  const catRows = Object.entries(catTotals)
+    .filter(([, bytes]) => bytes > 0)
+    .sort((a, b) => b[1] - a[1]);
+
+  $('storage-categories').innerHTML = catRows.length
+    ? catRows.map(([cat, bytes]) => {
+      const share = activeBytes > 0 ? Math.max(2, Math.round((bytes / activeBytes) * 100)) : 0;
+      return `
+        <div class="storage-cat-row">
+          <div class="storage-cat-head">
+            <span>${catLabels[cat] || cat}</span>
+            <span>${formatSize(bytes)}</span>
+          </div>
+          <div class="storage-cat-bar"><div class="storage-cat-fill" style="width:${share}%"></div></div>
+        </div>`;
+    }).join('')
+    : '<p class="choice-filtered" style="margin:0;">no active files yet</p>';
+
+  const largest = state.files.slice().sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0)).slice(0, 10);
+  const largestEl = $('storage-largest-list');
+  largestEl.innerHTML = largest.length
+    ? largest.map((f) => `
+      <div class="storage-file-row">
+        <span class="storage-file-name" title="${escapeHtml(displayName(f.key))}">${escapeHtml(displayName(f.key))}</span>
+        <span class="storage-file-size">${formatSize(Number(f.size) || 0)}</span>
+        <button type="button" class="preview-pill-btn storage-open-btn cursor-magnetic" data-key="${escapeHtml(f.key)}">open</button>
+      </div>
+    `).join('')
+    : '<p class="choice-filtered" style="margin:0;">no files in vault</p>';
+
+  largestEl.querySelectorAll('.storage-open-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const k = btn.dataset.key;
+      closeStorageModal();
+      if (k) previewFile(k);
+    });
+  });
+
+  const activity = state.meta?.activity || [];
+  $('storage-activity-list').innerHTML = activity.length
+    ? activity.map((a) => `
+      <div class="activity-row">
+        <span class="activity-badge">${escapeHtml(a.action || 'event')}</span>
+        <span class="activity-target" title="${escapeHtml(a.target || '')}">${escapeHtml(a.target || '')}${a.detail ? ` (${escapeHtml(a.detail)})` : ''}</span>
+        <span class="activity-time">${escapeHtml(relativeTime(a.ts))}</span>
+      </div>
+    `).join('')
+    : '<div class="empty-state" style="padding:36px 12px;"><div class="icon">📜</div><p>no recent activity yet</p></div>';
+}
+
+function openStorageModal(tab = 'overview') {
+  const modal = $('storage-modal');
+  state.lastFocused = document.activeElement;
+  renderStorageModalContent();
+  switchStorageTab(tab);
+  modal.classList.remove('hidden');
+  storageCleanup = trapFocus(modal);
+  setTimeout(() => $('storage-close').focus(), 60);
+}
+
+function closeStorageModal() {
+  const modal = $('storage-modal');
+  if (modal.classList.contains('hidden')) return;
+  modal.classList.add('hidden');
+  if (storageCleanup) storageCleanup();
+  storageCleanup = null;
+  if (state.lastFocused && document.contains(state.lastFocused)) {
+    try { state.lastFocused.focus(); } catch (_) {}
+  }
+}
+
+let infoKey = null;
+let infoCleanup = null;
+
+function renderInfoTags() {
+  const chipsEl = $('info-tags-chips');
+  if (!chipsEl || !infoKey) return;
+  const tags = getFileTags(infoKey);
+  chipsEl.innerHTML = tags.length
+    ? tags.map((t) => `<span class="info-tag-chip">#${escapeHtml(t)}<button type="button" data-remove-tag="${escapeHtml(t)}" aria-label="Remove tag ${escapeHtml(t)}">×</button></span>`).join('')
+    : '<span class="choice-filtered" style="margin:0;">no tags yet</span>';
+
+  chipsEl.querySelectorAll('[data-remove-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetTag = btn.dataset.removeTag;
+      const next = getFileTags(infoKey).filter((t) => t !== targetTag);
+      saveInfoTags(next);
+    });
+  });
+}
+
+async function saveInfoTags(tags) {
+  if (!infoKey) return;
+  try {
+    const res = await api('/meta/tags', {
+      method: 'POST',
+      body: JSON.stringify({ key: infoKey, tags }),
+    });
+    const clean = Array.isArray(res.tags) ? res.tags : [];
+    if (clean.length) state.meta.tags[infoKey] = clean;
+    else delete state.meta.tags[infoKey];
+    renderInfoTags();
+    renderTagFilterRow();
+    applyFilter();
+    playSound('pop');
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast(err.message, 'error');
+  }
+}
+
+async function loadInfoVersions(key) {
+  const listEl = $('info-versions-list');
+  if (!listEl) return;
+  listEl.innerHTML = '<span class="choice-filtered" style="margin:0;">checking snapshots…</span>';
+  try {
+    const res = await api(`/file/versions?key=${encodeURIComponent(key)}`);
+    if (infoKey !== key) return;
+    const versions = Array.isArray(res.versions) ? res.versions : [];
+    if (!versions.length) {
+      listEl.innerHTML = '<span class="choice-filtered" style="margin:0;">no previous snapshots yet</span>';
+      return;
+    }
+    listEl.innerHTML = versions.map((v) => `
+      <div class="version-row">
+        <span>${escapeHtml(formatFullDate(v.ts))} · ${formatSize(v.size)}</span>
+        <button type="button" class="preview-pill-btn version-restore-btn cursor-magnetic" data-vkey="${escapeHtml(v.version_key)}">restore</button>
+      </div>
+    `).join('');
+
+    listEl.querySelectorAll('.version-restore-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const vkey = btn.dataset.vkey;
+        if (!vkey || !infoKey) return;
+        const ok = await showConfirm({
+          title: 'restore this snapshot?',
+          message: 'current file content will be replaced with the selected version.',
+          okText: 'restore',
+          icon: '⏪',
+          danger: false,
+        });
+        if (!ok) return;
+        btn.disabled = true;
+        btn.textContent = '…';
+        try {
+          await api('/file/restore-version', {
+            method: 'POST',
+            body: JSON.stringify({ key: infoKey, version_key: vkey }),
+          });
+          showToast('snapshot restored', 'success');
+          playSound('success');
+          await loadFiles(false);
+          if (getCurrentPreviewKey() === infoKey) previewFile(infoKey);
+        } catch (err) {
+          if (err.message !== 'Unauthorized') showToast(err.message, 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'restore';
+        }
+      });
+    });
+  } catch (_) {
+    if (infoKey === key) {
+      listEl.innerHTML = '<span class="choice-filtered" style="margin:0;">snapshots unavailable</span>';
+    }
+  }
+}
+
+function renderInfoModalContent() {
+  if (!infoKey) return;
+  const file = state.files.find((f) => f.key === infoKey);
+  if (!file) return;
+  const name = displayName(infoKey);
+  const { folder } = splitKeyPath(infoKey);
+  const encrypted = isEncryptedKey(infoKey);
+  const pinned = isPinned(infoKey);
+
+  $('info-title').textContent = name;
+  $('info-meta-grid').innerHTML = `
+    <div class="info-kv"><span class="info-kv-label">folder</span><span class="info-kv-val" title="${escapeHtml(folder || 'root')}">${escapeHtml(folder || 'stash / (root)')}</span></div>
+    <div class="info-kv"><span class="info-kv-label">size</span><span class="info-kv-val">${formatSize(Number(file.size) || 0)}</span></div>
+    <div class="info-kv"><span class="info-kv-label">modified</span><span class="info-kv-val">${escapeHtml(formatFullDate(file.last_modified))}</span></div>
+    <div class="info-kv"><span class="info-kv-label">security</span><span class="info-kv-val">${encrypted ? '🔒 AES-256 encrypted' : 'standard storage'}</span></div>
+  `;
+
+  $('info-pin-btn').textContent = pinned ? '★ unpin' : '☆ pin file';
+  $('info-crypto-btn').textContent = encrypted ? '🔓 decrypt in-place' : '🔒 encrypt in-place';
+  $('info-raw-dl-btn').classList.toggle('hidden', !encrypted);
+  $('info-note-input').value = state.meta?.notes?.[infoKey] || '';
+  renderInfoTags();
+}
+
+function openInfoModal(key) {
+  const file = state.files.find((f) => f.key === key);
+  if (!file) return;
+  infoKey = key;
+  const modal = $('info-modal');
+  state.lastFocused = document.activeElement;
+  $('info-hash-value').textContent = 'not computed';
+  $('info-hash-btn').disabled = false;
+  $('info-hash-btn').textContent = 'compute';
+  $('info-hash-btn').onclick = null;
+  $('info-tag-input').value = '';
+  renderInfoModalContent();
+  loadInfoVersions(key);
+  modal.classList.remove('hidden');
+  infoCleanup = trapFocus(modal);
+  setTimeout(() => $('info-close').focus(), 60);
+}
+
+function closeInfoModal() {
+  const modal = $('info-modal');
+  if (modal.classList.contains('hidden')) return;
+  modal.classList.add('hidden');
+  infoKey = null;
+  if (infoCleanup) infoCleanup();
+  infoCleanup = null;
+  if (state.lastFocused && document.contains(state.lastFocused)) {
+    try { state.lastFocused.focus(); } catch (_) {}
+  }
+}
+
+async function handleFolderEntries(entries, targetFolder = state.currentFolder) {
   if (!entries.length) return;
   const choice = await promptFolderChoice(entries);
   if (!choice || !choice.entries.length) return;
   await enqueueUploadEntries(choice.entries, {
-    targetFolder: state.currentFolder,
+    targetFolder,
     mode: choice.mode,
-    encrypt: $('upload-encrypt-toggle').checked,
+    encrypt: isUploadEncryptEnabled(),
   });
 }
 
@@ -1176,13 +1801,16 @@ const CP_COMMANDS = [
   { id: 'folder-up', icon: '🗂️', label: 'Upload Folder', hint: 'keep or flat', run: () => { toggleCommandPalette(); folderInput.click(); } },
   { id: 'new-folder', icon: '📂', label: 'New Folder', hint: 'create here', run: () => { toggleCommandPalette(); createNewFolderAction(); } },
   { id: 'new-note', icon: '📝', label: 'New Note / Snippet', hint: 'quick text', run: () => { toggleCommandPalette(); openNoteModal(); } },
+  { id: 'encrypt-toggle', icon: '🔒', label: 'Toggle Upload Encryption', hint: 'AES-256', run: () => { setUploadEncrypt(!isUploadEncryptEnabled()); showToast(isUploadEncryptEnabled() ? 'upload encryption ON 🔒' : 'upload encryption OFF', 'info'); toggleCommandPalette(); } },
+  { id: 'storage', icon: '📊', label: 'Storage & Activity', hint: '10 GB quota', run: () => { toggleCommandPalette(); openStorageModal('overview'); } },
+  { id: 'shares', icon: '🔗', label: 'Active Ghost Links', hint: 'manage / revoke', run: () => { toggleCommandPalette(); openShareModal(null, 'active'); } },
   { id: 'grid', icon: '🔲', label: 'Toggle Grid / List View', hint: 'layout', run: () => { toggleCommandPalette(); toggleViewMode(); } },
   { id: 'trash', icon: '🗑️', label: 'Toggle Trash Bin', hint: '7-day retention', run: () => { toggleCommandPalette(); toggleTrashMode(); } },
   { id: 'search', icon: '🔎', label: 'Search Files', hint: 'jump to search', run: () => { toggleCommandPalette(); focusStashSearch(); } },
   { id: 'theme', icon: '🎨', label: 'Toggle Theme', hint: 'matcha / violet', run: () => { toggleTheme(); toggleCommandPalette(); } },
   { id: 'sound', icon: '🔊', label: 'Toggle Sound', hint: 'mute / unmute', run: () => { toggleSound(); toggleCommandPalette(); } },
   { id: 'refresh', icon: '🔄', label: 'Refresh Vault', hint: 'reload', run: () => { toggleCommandPalette(); loadFiles(false); showToast('refreshed', 'info'); } },
-  { id: 'lock', icon: '🔒', label: 'Instant Panic Lock', hint: 'Ctrl+Shift+L', run: () => { toggleCommandPalette(); panicLock(); } },
+  { id: 'lock', icon: '⚡', label: 'Instant Panic Lock', hint: 'Ctrl+Shift+L', run: () => { toggleCommandPalette(); panicLock(); } },
   { id: 'logout', icon: '🚪', label: 'Logout', hint: 'end session', run: () => { toggleCommandPalette(); doLogout(); } },
 ];
 
@@ -1209,29 +1837,126 @@ function updateCpHighlight() {
   });
 }
 
-function renderCpResults(query) {
-  const q = (query || '').toLowerCase().trim();
-  const matches = q
-    ? CP_COMMANDS.filter((c) => c.label.toLowerCase().includes(q) || c.id.includes(q))
-    : CP_COMMANDS;
-  state.cpMatches = matches;
+function fuzzyScore(text, query) {
+  const t = text.toLowerCase();
+  const q = query.toLowerCase();
+  if (t === q) return 100;
+  if (t.startsWith(q)) return 80;
+  const idx = t.indexOf(q);
+  if (idx !== -1) return 60 - Math.min(idx, 30);
+  let qi = 0;
+  for (let i = 0; i < t.length && qi < q.length; i++) {
+    if (t[i] === q[qi]) qi++;
+  }
+  return qi === q.length ? 20 : 0;
+}
 
-  if (matches.length) {
-    cpResults.innerHTML = '<div class="cp-section">Commands</div>' + matches.map((c, idx) =>
-      `<div class="${idx === state.cpActiveIndex ? 'cp-item active' : 'cp-item'}" data-idx="${idx}">${c.icon} ${escapeHtml(c.label)}<span class="cp-hint">${escapeHtml(c.hint)}</span></div>`,
-    ).join('');
+function renderCpResults(query) {
+  const q = (query || '').trim();
+  const sections = [];
+  const flatItems = [];
+
+  if (!q) {
+    const pinnedFiles = state.files.filter((f) => isPinned(f.key)).slice(0, 4);
+    if (pinnedFiles.length) {
+      sections.push({
+        title: 'Pinned Files',
+        items: pinnedFiles.map((f) => {
+          const name = displayName(f.key);
+          const { folder } = splitKeyPath(f.key);
+          return {
+            icon: '★',
+            label: name,
+            hint: folder ? `${folder}/` : formatSize(Number(f.size) || 0),
+            run: (shift) => {
+              toggleCommandPalette();
+              if (shift) downloadFile(f.key);
+              else previewFile(f.key);
+            },
+          };
+        }),
+      });
+    }
+    sections.push({ title: 'Commands', items: CP_COMMANDS });
+  } else {
+    const fileMatches = state.files
+      .map((f) => {
+        const name = displayName(f.key);
+        const { folder } = splitKeyPath(f.key);
+        const tags = getFileTags(f.key).join(' ');
+        const score = Math.max(fuzzyScore(name, q), fuzzyScore(`${folder} ${tags}`, q) - 10);
+        return { f, name, folder, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map(({ f, name, folder }) => ({
+        icon: getFileMeta(name).icon,
+        label: name,
+        hint: folder ? `${folder}/ · ⏎ view` : `${formatSize(Number(f.size) || 0)} · ⏎ view`,
+        run: (shift) => {
+          toggleCommandPalette();
+          if (state.trashMode) toggleTrashMode(false);
+          if (shift) downloadFile(f.key);
+          else previewFile(f.key);
+        },
+      }));
+
+    if (fileMatches.length) sections.push({ title: 'Files (Shift+Enter to download)', items: fileMatches });
+
+    const folderMatches = state.folders
+      .map((path) => ({ path, score: fuzzyScore(path, q) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 5)
+      .map(({ path }) => ({
+        icon: '📁',
+        label: path,
+        hint: 'open folder',
+        run: () => {
+          toggleCommandPalette();
+          if (state.trashMode) toggleTrashMode(false);
+          state.currentFolder = path;
+          state.filterType = 'all';
+          state.activeTag = null;
+          updateFilterPillUI();
+          renderTagFilterRow();
+          applyFilter();
+        },
+      }));
+
+    if (folderMatches.length) sections.push({ title: 'Folders', items: folderMatches });
+
+    const cmdMatches = CP_COMMANDS.filter((c) => fuzzyScore(c.label, q) > 0 || fuzzyScore(c.id, q) > 0);
+    if (cmdMatches.length) sections.push({ title: 'Commands', items: cmdMatches });
+  }
+
+  let htmlOut = '';
+  for (const sec of sections) {
+    htmlOut += `<div class="cp-section">${escapeHtml(sec.title)}</div>`;
+    for (const item of sec.items) {
+      const idx = flatItems.length;
+      flatItems.push(item);
+      htmlOut += `<div class="${idx === state.cpActiveIndex ? 'cp-item active' : 'cp-item'}" data-idx="${idx}">${item.icon} ${escapeHtml(item.label)}<span class="cp-hint">${escapeHtml(item.hint)}</span></div>`;
+    }
+  }
+
+  state.cpMatches = flatItems;
+
+  if (flatItems.length) {
+    cpResults.innerHTML = htmlOut;
     cpResults.querySelectorAll('.cp-item').forEach((el) => {
       el.addEventListener('mouseenter', () => {
         state.cpActiveIndex = Number(el.dataset.idx);
         updateCpHighlight();
       });
-      el.addEventListener('click', () => {
+      el.addEventListener('click', (e) => {
         const cmd = state.cpMatches[Number(el.dataset.idx)];
-        if (cmd) cmd.run();
+        if (cmd) cmd.run(e.shiftKey);
       });
     });
   } else {
-    cpResults.innerHTML = '<div class="cp-empty">no matching command</div>';
+    cpResults.innerHTML = '<div class="cp-empty">no matching files, folders, or commands</div>';
   }
 }
 
@@ -1243,8 +1968,32 @@ function toggleTrashMode(forceValue = null) {
   playSound('pop');
 }
 
+function hasOsFiles(e) {
+  const types = Array.from(e.dataTransfer?.types || []);
+  return types.includes('Files');
+}
+
+function isAnyModalOpen() {
+  return !cpModal.classList.contains('hidden')
+    || isPreviewOpen()
+    || !$('confirm-modal').classList.contains('hidden')
+    || !$('rename-modal').classList.contains('hidden')
+    || !$('folder-choice-modal').classList.contains('hidden')
+    || !$('new-folder-modal').classList.contains('hidden')
+    || !$('note-modal').classList.contains('hidden')
+    || !$('share-modal').classList.contains('hidden')
+    || !$('move-modal').classList.contains('hidden')
+    || !$('crypto-modal').classList.contains('hidden')
+    || !$('storage-modal').classList.contains('hidden')
+    || !$('info-modal').classList.contains('hidden')
+    || !$('conflict-modal').classList.contains('hidden');
+}
+
 registerLogoutHandler((msg) => doLogout(msg));
 registerActiveTransferCheck(hasActiveTransfers);
+registerSessionKeyListener((active) => {
+  $('session-key-pill')?.classList.toggle('hidden', !active);
+});
 
 initUploads({
   onFilesChanged: () => loadFiles(false),
@@ -1253,8 +2002,10 @@ initUploads({
 initPreview({
   getNavigableKeys: () => (state.trashMode ? [] : state.filteredFiles.map((f) => f.key)),
   onDownload: (key) => downloadFile(key),
-  onShare: (key) => openShareModal(key),
+  onShare: (key) => openShareModal(key, 'new'),
   onSaved: () => loadFiles(false),
+  onTogglePin: (key) => togglePinAction(key),
+  onOpenInfo: (key) => openInfoModal(key),
 });
 
 $('confirm-ok').addEventListener('click', () => closeConfirm(true));
@@ -1288,12 +2039,134 @@ pwToggle.addEventListener('click', () => {
   playSound('pop');
 });
 
+$('session-key-pill').addEventListener('click', () => {
+  clearCachedPassphrase();
+  showToast('session passphrase cleared from RAM 🔒', 'info');
+  playSound('delete');
+});
+
+$('shares-btn').addEventListener('click', () => {
+  playSound('pop');
+  openShareModal(null, 'active');
+});
+
 $('sound-btn').addEventListener('click', toggleSound);
 $('theme-btn').addEventListener('click', toggleTheme);
 $('panic-lock-btn').addEventListener('click', panicLock);
 $('logout-btn').addEventListener('click', () => { playSound('delete'); doLogout(); });
 $('search-trigger').addEventListener('click', toggleCommandPalette);
 $('cp-backdrop').addEventListener('click', toggleCommandPalette);
+
+$('stat-storage-card').addEventListener('click', () => {
+  playSound('pop');
+  openStorageModal('overview');
+});
+$('stat-storage-card').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    playSound('pop');
+    openStorageModal('overview');
+  }
+});
+
+$('storage-close').addEventListener('click', closeStorageModal);
+$('storage-modal').querySelector('[data-close-storage]').addEventListener('click', closeStorageModal);
+$('storage-tab-overview').addEventListener('click', () => { playSound('pop'); switchStorageTab('overview'); });
+$('storage-tab-activity').addEventListener('click', () => { playSound('pop'); switchStorageTab('activity'); });
+
+$('info-close').addEventListener('click', closeInfoModal);
+$('info-modal').querySelector('[data-close-info]').addEventListener('click', closeInfoModal);
+
+$('info-pin-btn').addEventListener('click', () => {
+  if (infoKey) togglePinAction(infoKey);
+});
+
+$('info-crypto-btn').addEventListener('click', async () => {
+  if (!infoKey) return;
+  const targetKey = infoKey;
+  closeInfoModal();
+  if (getCurrentPreviewKey() === targetKey) closePreview(true);
+  await toggleFileEncryption(targetKey);
+});
+
+$('info-raw-dl-btn').addEventListener('click', () => {
+  if (infoKey) downloadFile(infoKey, true);
+});
+
+$('info-hash-btn').addEventListener('click', async () => {
+  if (!infoKey) return;
+  const file = state.files.find((f) => f.key === infoKey);
+  if (file && Number(file.size) > 150 * 1024 * 1024) {
+    showToast('file too large for in-browser SHA-256 (>150 MB)', 'warning');
+    return;
+  }
+  const btn = $('info-hash-btn');
+  const valEl = $('info-hash-value');
+  btn.disabled = true;
+  btn.textContent = '…';
+  valEl.textContent = 'computing…';
+  const reqKey = infoKey;
+  try {
+    const dl = await api(`/download/${encodeKeyPath(reqKey)}`);
+    const resp = await fetch(dl.url);
+    if (!resp.ok) throw new Error('Fetch failed');
+    const buf = await resp.arrayBuffer();
+    const hex = await computeSha256Hex(buf);
+    if (infoKey !== reqKey) return;
+    valEl.textContent = hex;
+    btn.textContent = 'copy';
+    btn.disabled = false;
+    btn.onclick = async () => {
+      await copyTextToClipboard(hex).catch(() => {});
+      showToast('SHA-256 copied', 'success');
+      playSound('pop');
+    };
+  } catch (err) {
+    if (infoKey === reqKey) {
+      valEl.textContent = err.message || 'failed';
+      btn.textContent = 'retry';
+      btn.disabled = false;
+    }
+  }
+});
+
+const addTagFromInput = () => {
+  if (!infoKey) return;
+  const raw = $('info-tag-input').value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!raw) return;
+  const current = getFileTags(infoKey);
+  if (current.includes(raw)) {
+    $('info-tag-input').value = '';
+    return;
+  }
+  $('info-tag-input').value = '';
+  saveInfoTags([...current, raw]);
+};
+
+$('info-tag-add-btn').addEventListener('click', addTagFromInput);
+$('info-tag-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    addTagFromInput();
+  }
+});
+
+$('info-note-save-btn').addEventListener('click', async () => {
+  if (!infoKey) return;
+  const note = $('info-note-input').value.trim();
+  try {
+    const res = await api('/meta/note', {
+      method: 'POST',
+      body: JSON.stringify({ key: infoKey, note }),
+    });
+    if (res.note) state.meta.notes[infoKey] = res.note;
+    else delete state.meta.notes[infoKey];
+    showToast('note saved', 'success');
+    playSound('success');
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast(err.message, 'error');
+  }
+});
 
 cpInput.addEventListener('input', (e) => {
   state.cpActiveIndex = 0;
@@ -1311,7 +2184,7 @@ cpInput.addEventListener('keydown', (e) => {
     updateCpHighlight();
   } else if (e.key === 'Enter') {
     e.preventDefault();
-    state.cpMatches[state.cpActiveIndex]?.run();
+    state.cpMatches[state.cpActiveIndex]?.run(e.shiftKey);
   }
 });
 
@@ -1510,12 +2383,24 @@ $('btn-trash-back').addEventListener('click', () => toggleTrashMode(false));
 $('btn-empty-trash').addEventListener('click', () => permanentDeleteTrashAction([], true));
 $('view-toggle-btn').addEventListener('click', toggleViewMode);
 
+$('upload-encrypt-toggle').addEventListener('change', () => {
+  setUploadEncrypt(isUploadEncryptEnabled());
+});
+$('btn-encrypt-toolbar').addEventListener('click', () => {
+  setUploadEncrypt(!isUploadEncryptEnabled());
+  showToast(isUploadEncryptEnabled() ? 'upload encryption ON 🔒' : 'upload encryption OFF', 'info');
+  playSound('pop');
+});
+
 $('note-close').addEventListener('click', closeNoteModal);
 $('note-cancel').addEventListener('click', closeNoteModal);
 $('note-modal').querySelector('[data-close-note]').addEventListener('click', closeNoteModal);
 $('note-save').addEventListener('click', saveNoteModal);
 
 $('share-close').addEventListener('click', closeShareModal);
+$('share-close-active').addEventListener('click', closeShareModal);
+$('share-tab-new').addEventListener('click', () => switchShareTab('new'));
+$('share-tab-active').addEventListener('click', () => switchShareTab('active'));
 $('share-modal').querySelector('[data-close-share]').addEventListener('click', closeShareModal);
 $('share-generate-btn').addEventListener('click', generateShareLink);
 $('share-copy-btn').addEventListener('click', async () => {
@@ -1530,6 +2415,16 @@ $('share-ttl-pills').addEventListener('click', (e) => {
   if (!pill) return;
   shareTtl = Number(pill.dataset.ttl) || 3600;
   $('share-ttl-pills').querySelectorAll('.ttl-pill').forEach((b) => b.classList.toggle('active', b === pill));
+  playSound('pop');
+});
+
+$('tag-filter-row').addEventListener('click', (e) => {
+  const pill = e.target.closest('[data-tag]');
+  if (!pill) return;
+  const tag = pill.dataset.tag || '';
+  state.activeTag = state.activeTag === tag ? null : tag;
+  renderTagFilterRow();
+  applyFilter();
   playSound('pop');
 });
 
@@ -1623,6 +2518,9 @@ filesList.addEventListener('click', (e) => {
 
   const row = e.target.closest('.file-row');
   if (!row) return;
+  const rows = Array.from(filesList.querySelectorAll('.file-row'));
+  state.kbIndex = rows.indexOf(row);
+  applyKbHighlight();
   const key = row.dataset.key;
   if (!key || state.busyKeys.has(key)) return;
 
@@ -1636,7 +2534,9 @@ filesList.addEventListener('click', (e) => {
     }
     if (btn.classList.contains('view-btn')) previewFile(key);
     else if (btn.classList.contains('dl-btn')) downloadFile(key);
-    else if (btn.classList.contains('share-btn')) openShareModal(key);
+    else if (btn.classList.contains('pin-btn')) togglePinAction(key);
+    else if (btn.classList.contains('share-btn')) openShareModal(key, 'new');
+    else if (btn.classList.contains('info-btn')) openInfoModal(key);
     else if (btn.classList.contains('move-btn')) moveFilesAction([key]);
     else if (btn.classList.contains('rename-btn')) renameFile(key);
     else if (btn.classList.contains('del-btn')) deleteFile(key);
@@ -1647,6 +2547,55 @@ filesList.addEventListener('click', (e) => {
     playSound('pop');
     previewFile(key);
   }
+});
+
+
+filesList.addEventListener('dragstart', (e) => {
+  const row = e.target.closest('.file-row[data-key]');
+  if (!row || state.trashMode || e.target.closest('button, input, a')) {
+    e.preventDefault();
+    return;
+  }
+  const key = row.dataset.key;
+  const keys = state.selectedKeys.has(key) ? Array.from(state.selectedKeys) : [key];
+  setInternalDragKeys(keys);
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('application/x-ghostvault-keys', JSON.stringify(keys));
+  row.classList.add('dragging-row');
+});
+
+filesList.addEventListener('dragover', (e) => {
+  if (!isInternalDragActive()) return;
+  const folderRow = e.target.closest('.folder-row[data-folder-path]');
+  if (!folderRow) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  folderRow.classList.add('drop-target');
+});
+
+filesList.addEventListener('dragleave', (e) => {
+  const folderRow = e.target.closest('.folder-row[data-folder-path]');
+  if (!folderRow) return;
+  if (folderRow.contains(e.relatedTarget)) return;
+  folderRow.classList.remove('drop-target');
+});
+
+filesList.addEventListener('drop', (e) => {
+  const folderRow = e.target.closest('.folder-row[data-folder-path]');
+  if (!folderRow || !isInternalDragActive()) return;
+  e.preventDefault();
+  e.stopPropagation();
+  folderRow.classList.remove('drop-target');
+  const keys = getInternalDragKeys();
+  clearInternalDragKeys();
+  if (keys.length) moveFilesAction(keys, folderRow.dataset.folderPath || '');
+});
+
+filesList.addEventListener('dragend', () => {
+  filesList.querySelectorAll('.dragging-row, .drop-target').forEach((el) => {
+    el.classList.remove('dragging-row', 'drop-target');
+  });
+  clearInternalDragKeys();
 });
 
 bulkSelectAll.addEventListener('change', () => {
@@ -1733,52 +2682,92 @@ bulkDelete.addEventListener('click', async () => {
   }
 });
 
-let dragCounter = 0;
-
 uploadZone.addEventListener('click', (e) => {
   if (e.target.closest('input, button, label')) return;
   fileInput.click();
 });
+
 uploadZone.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
     fileInput.click();
   }
 });
-uploadZone.addEventListener('dragenter', (e) => {
+
+function getDropFolderTarget(target) {
+  const folderRow = target?.closest?.('.folder-row[data-folder-path]');
+  if (folderRow && !state.trashMode) return folderRow.dataset.folderPath || '';
+  const crumb = target?.closest?.('.crumb-btn[data-folder]');
+  if (crumb && !state.trashMode) return crumb.dataset.folder || '';
+  return state.currentFolder || '';
+}
+
+function updateGlobalDropTarget(target) {
+  if (!globalDropTarget) return;
+  const folder = getDropFolderTarget(target);
+  globalDropTarget.textContent = folder ? `into: ${folder}/` : 'into: stash (root)';
+}
+
+function hideGlobalDropOverlay() {
+  globalDragDepth = 0;
+  globalDropOverlay?.classList.add('hidden');
+  globalDropOverlay?.setAttribute('aria-hidden', 'true');
+}
+
+document.addEventListener('dragenter', (e) => {
+  if (!hasOsFiles(e) || appView.classList.contains('hidden') || state.trashMode) return;
   e.preventDefault();
-  dragCounter++;
-  if (dragCounter === 1) uploadZone.classList.add('dragover');
+  globalDragDepth += 1;
+  updateGlobalDropTarget(e.target);
+  globalDropOverlay?.classList.remove('hidden');
+  globalDropOverlay?.setAttribute('aria-hidden', 'false');
 });
-uploadZone.addEventListener('dragover', (e) => {
+
+document.addEventListener('dragover', (e) => {
+  if (!hasOsFiles(e) || appView.classList.contains('hidden') || state.trashMode) return;
   e.preventDefault();
-  e.dataTransfer.dropEffect = 'copy';
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  updateGlobalDropTarget(e.target);
 });
-uploadZone.addEventListener('dragleave', (e) => {
+
+document.addEventListener('dragleave', (e) => {
+  if (!hasOsFiles(e) || appView.classList.contains('hidden')) return;
+  globalDragDepth = Math.max(0, globalDragDepth - 1);
+  if (globalDragDepth === 0) hideGlobalDropOverlay();
+});
+
+document.addEventListener('drop', async (e) => {
+  if (isInternalDragActive() || !hasOsFiles(e)) return;
+  if (appView.classList.contains('hidden')) return;
   e.preventDefault();
-  dragCounter--;
-  if (dragCounter <= 0) {
-    dragCounter = 0;
-    uploadZone.classList.remove('dragover');
+  const targetFolder = getDropFolderTarget(e.target);
+  hideGlobalDropOverlay();
+  if (state.trashMode) {
+    showToast('leave the trash bin before uploading', 'warning');
+    return;
+  }
+  if (isAnyModalOpen()) {
+    showToast('close the open panel before uploading', 'info');
+    return;
+  }
+  try {
+    const { entries, hasDirectory } = await extractDroppedEntries(e.dataTransfer);
+    if (!entries.length) return;
+    if (hasDirectory) {
+      await handleFolderEntries(entries, targetFolder);
+    } else {
+      await enqueueUploadEntries(entries, {
+        targetFolder,
+        mode: 'flat',
+        encrypt: isUploadEncryptEnabled(),
+      });
+    }
+  } catch (err) {
+    showToast(err.message || 'could not read dropped files', 'error');
   }
 });
-uploadZone.addEventListener('drop', async (e) => {
-  e.preventDefault();
-  dragCounter = 0;
-  uploadZone.classList.remove('dragover');
-  if (state.trashMode) return;
-  const { entries, hasDirectory } = await extractDroppedEntries(e.dataTransfer);
-  if (!entries.length) return;
-  if (hasDirectory) {
-    await handleFolderEntries(entries);
-  } else {
-    await enqueueUploadEntries(entries, {
-      targetFolder: state.currentFolder,
-      mode: 'flat',
-      encrypt: $('upload-encrypt-toggle').checked,
-    });
-  }
-});
+
+window.addEventListener('blur', hideGlobalDropOverlay);
 
 fileInput.addEventListener('change', async () => {
   const files = Array.from(fileInput.files || []);
@@ -1807,10 +2796,23 @@ $('fab-upload').addEventListener('click', () => {
 });
 
 document.addEventListener('paste', (e) => {
-  if (appView.classList.contains('hidden') || state.trashMode) return;
+  if (appView.classList.contains('hidden') || state.trashMode || isAnyModalOpen()) return;
   const target = e.target;
-  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-  const files = Array.from(e.clipboardData?.files || []);
+  if (target && (
+    target.tagName === 'INPUT'
+    || target.tagName === 'TEXTAREA'
+    || target.isContentEditable
+    || target.closest?.('[contenteditable="true"]')
+  )) return;
+
+  const clipboard = e.clipboardData;
+  let files = Array.from(clipboard?.files || []);
+  if (!files.length && clipboard?.items) {
+    files = Array.from(clipboard.items)
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+  }
   if (files.length) {
     e.preventDefault();
     enqueueUploadEntries(
@@ -1818,69 +2820,142 @@ document.addEventListener('paste', (e) => {
       {
         targetFolder: state.currentFolder,
         mode: 'flat',
-        encrypt: $('upload-encrypt-toggle').checked,
+        encrypt: isUploadEncryptEnabled(),
       },
     );
+    return;
   }
+
+  const text = String(clipboard?.getData('text/plain') || '').trim();
+  if (!text) return;
+  e.preventDefault();
+  openNoteModal({
+    filename: suggestFilenameForText(text),
+    content: text,
+  });
+  showToast('clipboard text ready as a new note', 'info');
 });
 
 document.addEventListener('keydown', (e) => {
   recordUserActivity();
   const isMac = navigator.platform.toLowerCase().includes('mac');
   const mod = isMac ? e.metaKey : e.ctrlKey;
-
-  if (mod && e.shiftKey && e.key.toLowerCase() === 'l' && !appView.classList.contains('hidden')) {
-    e.preventDefault();
-    panicLock();
-    return;
-  }
-
-  if (mod && e.key.toLowerCase() === 'k' && !appView.classList.contains('hidden')) {
-    e.preventDefault();
-    toggleCommandPalette();
-    return;
-  }
-
-  if (isPreviewOpen() && !isPreviewEditing()) {
-    if (e.key === 'ArrowLeft') { e.preventDefault(); navigatePreview(-1); return; }
-    if (e.key === 'ArrowRight') { e.preventDefault(); navigatePreview(1); return; }
-  }
-
-  const anyModalOpen = !cpModal.classList.contains('hidden')
-    || isPreviewOpen()
-    || !$('confirm-modal').classList.contains('hidden')
-    || !$('rename-modal').classList.contains('hidden')
-    || !$('folder-choice-modal').classList.contains('hidden')
-    || !$('new-folder-modal').classList.contains('hidden')
-    || !$('note-modal').classList.contains('hidden')
-    || !$('share-modal').classList.contains('hidden')
-    || !$('move-modal').classList.contains('hidden')
-    || !$('crypto-modal').classList.contains('hidden');
-
+  const appVisible = !appView.classList.contains('hidden');
   const typing = e.target && (
     e.target.tagName === 'INPUT'
     || e.target.tagName === 'TEXTAREA'
     || e.target.tagName === 'SELECT'
     || e.target.isContentEditable
   );
+  const listNavigationContext = !typing && (
+    e.target === document.body
+    || e.target === document.documentElement
+    || e.target === filesList
+    || Boolean(e.target.closest?.('.file-row'))
+  );
 
-  if (e.key === '/' && !typing && !anyModalOpen && !appView.classList.contains('hidden')) {
+  if (mod && e.shiftKey && e.key.toLowerCase() === 'l' && appVisible) {
+    e.preventDefault();
+    panicLock();
+    return;
+  }
+
+  if (mod && e.key.toLowerCase() === 'k' && appVisible) {
+    e.preventDefault();
+    toggleCommandPalette();
+    return;
+  }
+
+  if (mod && e.key.toLowerCase() === 'f' && isPreviewOpen() && !isPreviewEditing()) {
+    e.preventDefault();
+    openPreviewFind();
+    return;
+  }
+
+  if (isPreviewOpen() && !isPreviewEditing() && !isPreviewFindOpen()) {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      navigatePreview(-1);
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      navigatePreview(1);
+      return;
+    }
+  }
+
+  if (!appVisible || isAnyModalOpen() || typing) {
+    if (e.key === 'Escape') {
+      if (!$('crypto-modal').classList.contains('hidden')) closeCryptoModal(null);
+      else if (!$('conflict-modal').classList.contains('hidden')) closeConflictModal({ action: 'skip', applyAll: false });
+      else if (!$('info-modal').classList.contains('hidden')) closeInfoModal();
+      else if (!$('storage-modal').classList.contains('hidden')) closeStorageModal();
+      else if (!$('confirm-modal').classList.contains('hidden')) closeConfirm(false);
+      else if (!$('rename-modal').classList.contains('hidden')) closeRename(null);
+      else if (!$('folder-choice-modal').classList.contains('hidden')) closeFolderChoice(null);
+      else if (!$('new-folder-modal').classList.contains('hidden')) closeNewFolder(null);
+      else if (!$('move-modal').classList.contains('hidden')) closeMoveModal(null);
+      else if (!$('note-modal').classList.contains('hidden')) closeNoteModal();
+      else if (!$('share-modal').classList.contains('hidden')) closeShareModal();
+      else if (!cpModal.classList.contains('hidden')) toggleCommandPalette();
+      else if (e.target.id === 'preview-find-input') closePreviewFind();
+      else if (isPreviewFindOpen()) closePreviewFind();
+      else if (isPreviewOpen()) closePreview();
+    }
+    return;
+  }
+
+  if (e.key === '/' && !typing) {
     e.preventDefault();
     focusStashSearch();
     return;
   }
 
-  if (e.key === 'Escape') {
-    if (!$('crypto-modal').classList.contains('hidden')) { closeCryptoModal(null); return; }
-    if (!$('confirm-modal').classList.contains('hidden')) { closeConfirm(false); return; }
-    if (!$('rename-modal').classList.contains('hidden')) { closeRename(null); return; }
-    if (!$('folder-choice-modal').classList.contains('hidden')) { closeFolderChoice(null); return; }
-    if (!$('new-folder-modal').classList.contains('hidden')) { closeNewFolder(null); return; }
-    if (!$('move-modal').classList.contains('hidden')) { closeMoveModal(null); return; }
-    if (!$('note-modal').classList.contains('hidden')) { closeNoteModal(); return; }
-    if (!$('share-modal').classList.contains('hidden')) { closeShareModal(); return; }
-    if (!cpModal.classList.contains('hidden')) { toggleCommandPalette(); return; }
-    if (isPreviewOpen()) { closePreview(); return; }
+  const rows = Array.from(filesList.querySelectorAll('.file-row'));
+  if (!rows.length) return;
+
+  if (listNavigationContext && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')) {
+    const activeRow = e.target.closest?.('.file-row');
+    const focusedIndex = activeRow ? rows.indexOf(activeRow) : state.kbIndex;
+    let nextIndex = focusedIndex;
+    if (e.key === 'ArrowDown') nextIndex = focusedIndex < 0 ? 0 : Math.min(rows.length - 1, focusedIndex + 1);
+    if (e.key === 'ArrowUp') nextIndex = focusedIndex < 0 ? rows.length - 1 : Math.max(0, focusedIndex - 1);
+    if (e.key === 'Home') nextIndex = 0;
+    if (e.key === 'End') nextIndex = rows.length - 1;
+    e.preventDefault();
+    state.kbIndex = nextIndex;
+    applyKbHighlight();
+    rows[nextIndex]?.focus({ preventScroll: true });
+    return;
+  }
+
+  if (listNavigationContext && e.key === 'Enter' && state.kbIndex >= 0) {
+    const row = rows[state.kbIndex];
+    if (!row) return;
+    e.preventDefault();
+    const folderPath = row.dataset.folderPath;
+    const key = row.dataset.key;
+    if (folderPath) {
+      state.currentFolder = folderPath;
+      state.selectedKeys.clear();
+      applyFilter();
+    } else if (key) {
+      if (state.trashMode) restoreTrashAction([key]);
+      else if (e.shiftKey) downloadFile(key);
+      else previewFile(key);
+    }
+    return;
+  }
+
+  if (listNavigationContext && e.key === ' ' && state.kbIndex >= 0) {
+    const row = rows[state.kbIndex];
+    const cb = row?.querySelector('.file-check');
+    if (cb) {
+      e.preventDefault();
+      cb.checked = !cb.checked;
+      cb.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   }
 });
 
@@ -1892,14 +2967,14 @@ window.addEventListener('online', updateNetworkStatus);
 window.addEventListener('offline', updateNetworkStatus);
 
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState === 'visible' && state.token && !appView.classList.contains('hidden')) {
-    if (state.expiresAt && Date.now() > state.expiresAt) {
-      doLogout('Session expired. Login again.');
-      return;
-    }
-    await ensureFreshToken(false);
-    if (state.listLoaded) loadFiles(false);
+  if (document.visibilityState !== 'visible' || !state.token || appView.classList.contains('hidden')) return;
+  if (state.expiresAt && Date.now() > state.expiresAt) {
+    doLogout('Session expired. Login again.');
+    return;
   }
+  await ensureFreshToken(false);
+  const elapsed = Date.now() - (Number(state.lastListFetch) || 0);
+  if (!state.listLoaded || elapsed >= 45000) loadFiles(false);
 });
 
 window.addEventListener('beforeunload', (e) => {
@@ -1917,7 +2992,13 @@ window.addEventListener('resize', () => {
   if (f) f.style.display = hide ? 'none' : '';
 });
 
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+}
+
 window.addEventListener('DOMContentLoaded', () => {
+  registerServiceWorker();
   updateNetworkStatus();
   try {
     applyTheme(localStorage.getItem('gv-theme') === 'matcha' ? 'matcha' : 'default');

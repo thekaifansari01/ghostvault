@@ -1,9 +1,35 @@
-import { $, state, trapFocus, playSound } from './api.js';
+import { $, state, trapFocus, playSound, getFileExtension } from './api.js';
 
 const MAGIC = new TextEncoder().encode('GVENC1');
 const SALT_LEN = 16;
 const IV_LEN = 12;
 const ITERATIONS = 200000;
+
+let sessionPassphrase = null;
+let sessionKeyListener = null;
+
+export function registerSessionKeyListener(fn) {
+  sessionKeyListener = fn;
+  if (sessionKeyListener) sessionKeyListener(Boolean(sessionPassphrase));
+}
+
+export function hasCachedPassphrase() {
+  return Boolean(sessionPassphrase);
+}
+
+export function getCachedPassphrase() {
+  return sessionPassphrase;
+}
+
+export function setCachedPassphrase(pass) {
+  sessionPassphrase = pass || null;
+  if (sessionKeyListener) sessionKeyListener(Boolean(sessionPassphrase));
+}
+
+export function clearCachedPassphrase() {
+  sessionPassphrase = null;
+  if (sessionKeyListener) sessionKeyListener(false);
+}
 
 async function deriveKey(passphrase, salt, usages) {
   const baseKey = await crypto.subtle.importKey(
@@ -64,6 +90,39 @@ export async function encryptFile(file, passphrase) {
   return new File([encBytes], name, { type: 'application/octet-stream' });
 }
 
+export function guessMimeFromName(filename) {
+  const ext = getFileExtension(filename || '');
+  const map = {
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+    webp: 'image/webp', bmp: 'image/bmp', ico: 'image/x-icon', avif: 'image/avif',
+    svg: 'image/svg+xml', pdf: 'application/pdf',
+    mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/mp4', ogv: 'video/ogg',
+    mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac', opus: 'audio/opus',
+    json: 'application/json', html: 'text/html', htm: 'text/html', css: 'text/css',
+    js: 'application/javascript', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv',
+    zip: 'application/zip',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+export async function decryptToBlob(arrayBuffer, originalFilename, passphrase) {
+  const plainBuf = await decryptBuffer(arrayBuffer, passphrase);
+  const mime = guessMimeFromName(originalFilename);
+  return {
+    plainBuf,
+    blob: new Blob([plainBuf], { type: mime }),
+    filename: originalFilename,
+    mime,
+  };
+}
+
+export async function computeSha256Hex(arrayBuffer) {
+  const digest = await crypto.subtle.digest('SHA-256', arrayBuffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 let cryptoResolve = null;
 let cryptoCleanup = null;
 let cryptoMode = 'decrypt';
@@ -76,6 +135,7 @@ function wireCryptoModal() {
   const modal = $('crypto-modal');
   const passInput = $('crypto-pass-input');
   const confirmInput = $('crypto-confirm-input');
+  const rememberCheck = $('crypto-remember-check');
   const errEl = $('crypto-error');
   const toggleBtn = $('crypto-pw-toggle');
 
@@ -93,6 +153,9 @@ function wireCryptoModal() {
       playSound('delete');
       confirmInput.focus();
       return;
+    }
+    if (rememberCheck && rememberCheck.checked) {
+      setCachedPassphrase(pass);
     }
     closeCryptoModal(pass);
   };
@@ -135,6 +198,7 @@ export function closeCryptoModal(result = null) {
   $('crypto-confirm-input').type = 'password';
   $('crypto-pw-toggle').setAttribute('aria-pressed', 'false');
   $('crypto-error').textContent = '';
+  if ($('crypto-remember-check')) $('crypto-remember-check').checked = false;
   if (cryptoCleanup) cryptoCleanup();
   cryptoCleanup = null;
   const r = cryptoResolve;
@@ -150,6 +214,8 @@ export function promptPassphrase({
   title = 'passphrase required',
   desc = 'enter a passphrase to unlock this file.',
   okText = 'continue',
+  initialError = '',
+  showRemember = true,
 } = {}) {
   wireCryptoModal();
   return new Promise((resolve) => {
@@ -159,13 +225,64 @@ export function promptPassphrase({
     $('crypto-title').textContent = title;
     $('crypto-desc').textContent = desc;
     $('crypto-ok').textContent = okText;
-    $('crypto-error').textContent = '';
+    $('crypto-error').textContent = initialError || '';
     $('crypto-pass-input').value = '';
     $('crypto-confirm-input').value = '';
     $('crypto-confirm-wrap').classList.toggle('hidden', mode !== 'encrypt');
+    const remWrap = $('crypto-remember-wrap');
+    if (remWrap) remWrap.classList.toggle('hidden', !showRemember);
+    const remCheck = $('crypto-remember-check');
+    if (remCheck) remCheck.checked = hasCachedPassphrase();
     modal.classList.remove('hidden');
     cryptoResolve = resolve;
     cryptoCleanup = trapFocus(modal);
     setTimeout(() => $('crypto-pass-input').focus(), 60);
   });
+}
+
+export async function obtainEncryptPassphrase({
+  title = 'encrypt before upload',
+  desc = 'set a passphrase. GhostVault never stores it.',
+  okText = 'encrypt & upload',
+} = {}) {
+  const cached = getCachedPassphrase();
+  if (cached) return cached;
+  return promptPassphrase({ mode: 'encrypt', title, desc, okText, showRemember: true });
+}
+
+export async function decryptWithSession(arrayBuffer, realName, {
+  title = 'unlock encrypted file',
+  desc = '',
+  okText = 'unlock',
+} = {}) {
+  const cached = getCachedPassphrase();
+  if (cached) {
+    try {
+      const plainBuf = await decryptBuffer(arrayBuffer, cached);
+      return { plainBuf, passphrase: cached };
+    } catch (_) {}
+  }
+
+  let errorMsg = '';
+  const finalDesc = desc || `enter passphrase to decrypt "${realName}" in your browser.`;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const pass = await promptPassphrase({
+      mode: 'decrypt',
+      title,
+      desc: finalDesc,
+      okText,
+      initialError: errorMsg,
+      showRemember: true,
+    });
+    if (!pass) return null;
+    try {
+      const plainBuf = await decryptBuffer(arrayBuffer, pass);
+      return { plainBuf, passphrase: pass };
+    } catch (_) {
+      errorMsg = 'wrong passphrase — try again';
+      playSound('delete');
+    }
+  }
+  throw new Error('Wrong passphrase or corrupted file');
 }

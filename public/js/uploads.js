@@ -1,9 +1,12 @@
 import {
-  $, state, api, MAX_FILE_SIZE, MAX_TOTAL_FILES, ICON_X,
-  escapeHtml, formatSize, getFileMeta, displayName, splitKeyPath,
-  uid, playSound, triggerHaptic, showToast, showConfirm, loadScript, debounce,
+  $, state, api, MAX_FILE_SIZE, MAX_ENCRYPT_SIZE, MAX_TOTAL_FILES, ICON_X,
+  escapeHtml, formatSize, getFileMeta, displayName, baseDisplayName,
+  splitKeyPath, isEncryptedKey, encodeKeyPath, uid,
+  playSound, triggerHaptic, showToast, showConfirm, trapFocus, loadScript, debounce,
 } from './api.js';
-import { encryptFile, promptPassphrase } from './crypto.js';
+import {
+  encryptFile, obtainEncryptPassphrase, decryptWithSession, guessMimeFromName,
+} from './crypto.js';
 
 const MAX_CONCURRENT_UPLOADS = 3;
 const PRESIGN_BATCH_SIZE = 40;
@@ -63,7 +66,9 @@ function renderTaskItem(task) {
   let el = listEl.querySelector(`[data-upload-id="${task.id}"]`);
   const meta = task.kind === 'zip'
     ? { icon: '📦', cls: 'file-icon-archive' }
-    : getFileMeta(task.displayLabel || task.file?.name || '');
+    : task.kind === 'crypto'
+      ? { icon: '🔐', cls: 'file-icon-encrypted' }
+      : getFileMeta(task.displayLabel || task.file?.name || '');
 
   if (!el) {
     el = document.createElement('div');
@@ -188,7 +193,7 @@ function startPresignedUpload(task) {
   task.xhr = xhr;
   xhr.open('PUT', task.presign.url);
   xhr.setRequestHeader('Content-Type', task.presign.content_type || 'application/octet-stream');
-  xhr.timeout = 600000;
+  xhr.timeout = 900000;
 
   let lastTime = Date.now();
   let lastLoaded = 0;
@@ -265,6 +270,54 @@ function startPresignedUpload(task) {
   xhr.send(task.file);
 }
 
+let conflictResolve = null;
+let conflictCleanup = null;
+let conflictWired = false;
+
+function wireConflictModal() {
+  if (conflictWired) return;
+  conflictWired = true;
+  const modal = $('conflict-modal');
+  const reply = (action) => {
+    const applyAll = Boolean($('conflict-apply-all')?.checked);
+    closeConflictModal({ action, applyAll });
+  };
+  $('conflict-skip').addEventListener('click', () => reply('skip'));
+  $('conflict-keep').addEventListener('click', () => reply('keep'));
+  $('conflict-replace').addEventListener('click', () => reply('replace'));
+  modal.querySelector('[data-close-conflict]').addEventListener('click', () => reply('skip'));
+}
+
+export function closeConflictModal(result = null) {
+  if (!conflictResolve) return;
+  $('conflict-modal').classList.add('hidden');
+  if ($('conflict-apply-all')) $('conflict-apply-all').checked = false;
+  if (conflictCleanup) conflictCleanup();
+  conflictCleanup = null;
+  const r = conflictResolve;
+  conflictResolve = null;
+  r(result || { action: 'skip', applyAll: false });
+  if (state.lastFocused && document.contains(state.lastFocused)) {
+    try { state.lastFocused.focus(); } catch (_) {}
+  }
+}
+
+function promptConflict(filename, folder, showApplyAll) {
+  wireConflictModal();
+  return new Promise((resolve) => {
+    const modal = $('conflict-modal');
+    state.lastFocused = document.activeElement;
+    const loc = folder ? `stash / ${folder}` : 'stash (root)';
+    $('conflict-message').textContent = `"${filename}" already exists in ${loc}. What would you like to do?`;
+    $('conflict-all-wrap').classList.toggle('hidden', !showApplyAll);
+    $('conflict-apply-all').checked = false;
+    modal.classList.remove('hidden');
+    conflictResolve = resolve;
+    conflictCleanup = trapFocus(modal);
+    setTimeout(() => $('conflict-replace').focus(), 60);
+  });
+}
+
 function resolveTargetFolder(relativePath, baseFolder, mode) {
   if (mode === 'flat') return baseFolder || '';
   const clean = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
@@ -272,6 +325,14 @@ function resolveTargetFolder(relativePath, baseFolder, mode) {
   const relDir = idx > 0 ? clean.slice(0, idx) : '';
   if (baseFolder && relDir) return `${baseFolder}/${relDir}`;
   return relDir || baseFolder || '';
+}
+
+function findExistingConflict(folder, filename) {
+  const lower = filename.toLowerCase();
+  return state.files.find((f) => {
+    const { folder: fFolder } = splitKeyPath(f.key);
+    return fFolder === folder && displayName(f.key).toLowerCase() === lower;
+  }) || null;
 }
 
 export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 'flat', encrypt = false } = {}) {
@@ -291,22 +352,53 @@ export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 
     showToast(`skipped ${empty.length} empty ${empty.length === 1 ? 'file' : 'files'}`, 'warning');
   }
 
-  const maxAllowed = encrypt ? MAX_FILE_SIZE - 128 : MAX_FILE_SIZE;
+  const maxAllowed = encrypt ? MAX_ENCRYPT_SIZE - 128 : MAX_FILE_SIZE;
+  const limitLabel = encrypt ? '100 MB encrypted' : '500 MB';
   const oversized = entries.filter((e) => e.file.size > maxAllowed);
   if (oversized.length) {
     const names = oversized.slice(0, 2).map((e) => e.file.name).join(', ');
-    showToast(`too large (max 100 MB): ${names}`, 'error', 4500);
+    showToast(`too large (max ${limitLabel}): ${names}`, 'error', 4500);
   }
 
   const valid = entries.filter((e) => e.file.size > 0 && e.file.size <= maxAllowed);
   if (!valid.length) return;
 
+  const plan = valid.map((item) => {
+    const folder = resolveTargetFolder(item.relativePath, targetFolder, mode);
+    const finalName = encrypt && !item.file.name.toLowerCase().endsWith('.gvenc')
+      ? `${item.file.name}.gvenc`
+      : item.file.name;
+    const conflict = findExistingConflict(folder, finalName);
+    return { item, folder, finalName, conflict, replaceKey: null };
+  });
+
+  const conflictCount = plan.filter((p) => p.conflict).length;
+  let rememberedAction = null;
+  const resolvedPlan = [];
+
+  for (const entry of plan) {
+    if (!entry.conflict) {
+      resolvedPlan.push(entry);
+      continue;
+    }
+    let action = rememberedAction;
+    if (!action) {
+      const res = await promptConflict(entry.finalName, entry.folder, conflictCount > 1);
+      action = res.action;
+      if (res.applyAll) rememberedAction = action;
+    }
+    if (action === 'skip') continue;
+    if (action === 'replace') entry.replaceKey = entry.conflict.key;
+    resolvedPlan.push(entry);
+  }
+
+  if (!resolvedPlan.length) return;
+
   let passphrase = null;
   if (encrypt) {
-    passphrase = await promptPassphrase({
-      mode: 'encrypt',
+    passphrase = await obtainEncryptPassphrase({
       title: 'encrypt before upload',
-      desc: `set a passphrase for ${valid.length} ${valid.length === 1 ? 'file' : 'files'}. remember it — GhostVault never stores it.`,
+      desc: `set a passphrase for ${resolvedPlan.length} ${resolvedPlan.length === 1 ? 'file' : 'files'}. remember it — GhostVault never stores it.`,
       okText: 'encrypt & upload',
     });
     if (!passphrase) return;
@@ -317,24 +409,26 @@ export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 
     state.dockHideTimer = null;
   }
 
-  const prepared = [];
-  for (const item of valid) {
-    let fileObj = item.file;
+  const newTasks = [];
+  const replaceTasks = [];
+
+  for (const entry of resolvedPlan) {
+    let fileObj = entry.item.file;
     if (passphrase) {
       try {
         fileObj = await encryptFile(fileObj, passphrase);
-      } catch (err) {
-        showToast(`encryption failed for ${item.file.name}`, 'error');
+      } catch (_) {
+        showToast(`encryption failed for ${entry.item.file.name}`, 'error');
         continue;
       }
     }
-    const folder = resolveTargetFolder(item.relativePath, targetFolder, mode);
     const task = {
       id: uid(),
       kind: 'upload',
       file: fileObj,
-      folder,
-      displayLabel: folder ? `${folder}/${fileObj.name}` : fileObj.name,
+      folder: entry.folder,
+      replaceKey: entry.replaceKey,
+      displayLabel: entry.folder ? `${entry.folder}/${fileObj.name}` : fileObj.name,
       sizeLabel: formatSize(fileObj.size),
       status: 'queued',
       progress: 0,
@@ -343,19 +437,46 @@ export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 
       xhr: null,
       abortController: null,
     };
-    prepared.push(task);
     state.uploadQueue.push(task);
     renderTaskItem(task);
+    if (entry.replaceKey) replaceTasks.push(task);
+    else newTasks.push(task);
   }
 
   passphrase = null;
-  if (!prepared.length) return;
+  if (!newTasks.length && !replaceTasks.length) return;
 
   $('upload-queue').classList.remove('hidden');
   updateDockHeader();
 
-  for (let i = 0; i < prepared.length; i += PRESIGN_BATCH_SIZE) {
-    const chunk = prepared.slice(i, i + PRESIGN_BATCH_SIZE).filter((t) => t.status !== 'cancelled');
+  for (const task of replaceTasks) {
+    if (task.status === 'cancelled') continue;
+    try {
+      await api('/file/snapshot', {
+        method: 'POST',
+        body: JSON.stringify({ key: task.replaceKey }),
+      }).catch(() => {});
+      const presign = await api('/overwrite-url', {
+        method: 'POST',
+        body: JSON.stringify({
+          key: task.replaceKey,
+          size: task.file.size,
+          content_type: task.file.type || 'application/octet-stream',
+        }),
+      });
+      task.presign = presign;
+      pumpQueue();
+    } catch (err) {
+      if (err.message === 'Unauthorized') return;
+      task.status = 'error';
+      renderTaskItem(task);
+      showToast(err.message || 'Replace setup failed', 'error');
+      playSound('delete');
+    }
+  }
+
+  for (let i = 0; i < newTasks.length; i += PRESIGN_BATCH_SIZE) {
+    const chunk = newTasks.slice(i, i + PRESIGN_BATCH_SIZE).filter((t) => t.status !== 'cancelled');
     if (!chunk.length) continue;
 
     try {
@@ -395,6 +516,244 @@ export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 
   }
 }
 
+export async function downloadEncryptedSmart(key, { raw = false } = {}) {
+  if (!navigator.onLine) {
+    showToast("you're offline — can't download now", 'error');
+    return;
+  }
+
+  if (raw || !isEncryptedKey(key)) {
+    const data = await api(`/download/${encodeKeyPath(key)}`);
+    if (!data || !data.url) throw new Error('Download link unavailable');
+    const a = document.createElement('a');
+    a.href = data.url;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast(`downloading ${displayName(key)}`, 'success');
+    return;
+  }
+
+  if (state.dockHideTimer) {
+    clearTimeout(state.dockHideTimer);
+    state.dockHideTimer = null;
+  }
+
+  const realName = baseDisplayName(key);
+  const controller = new AbortController();
+  const task = {
+    id: uid(),
+    kind: 'crypto',
+    displayLabel: `decrypt: ${realName}`,
+    sizeLabel: 'fetching…',
+    status: 'working',
+    statusText: 'fetching',
+    progress: 15,
+    speedText: '',
+    abortController: controller,
+  };
+  state.uploadQueue.push(task);
+  renderTaskItem(task);
+  $('upload-queue').classList.remove('hidden');
+  updateDockHeader();
+
+  try {
+    const data = await api(`/download/${encodeKeyPath(key)}`, { signal: controller.signal });
+    const resp = await fetch(data.url, { signal: controller.signal });
+    if (!resp.ok) throw new Error('Failed to fetch encrypted file');
+    const encBuf = await resp.arrayBuffer();
+    task.sizeLabel = formatSize(encBuf.byteLength);
+    task.progress = 55;
+    task.statusText = 'unlocking';
+    renderTaskItem(task);
+
+    const unlocked = await decryptWithSession(encBuf, realName, {
+      title: 'decrypt & download',
+      desc: `enter passphrase to decrypt "${realName}" before saving.`,
+      okText: 'decrypt & save',
+    });
+    if (!unlocked) {
+      task.status = 'cancelled';
+      renderTaskItem(task);
+      return;
+    }
+
+    task.progress = 95;
+    task.statusText = 'saving';
+    renderTaskItem(task);
+
+    const blob = new Blob([unlocked.plainBuf], { type: guessMimeFromName(realName) });
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = realName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+
+    task.status = 'done';
+    task.progress = 100;
+    task.sizeLabel = formatSize(blob.size);
+    renderTaskItem(task);
+    showToast(`downloaded ${realName}`, 'success');
+    playSound('success');
+  } catch (err) {
+    if (err.name === 'AbortError' || task.status === 'cancelled') {
+      task.status = 'cancelled';
+      renderTaskItem(task);
+    } else if (err.message !== 'Unauthorized') {
+      task.status = 'error';
+      renderTaskItem(task);
+      showToast(err.message || 'Decrypt download failed', 'error');
+      playSound('delete');
+    }
+  } finally {
+    updateDockHeader();
+    scheduleDockAutoHide();
+  }
+}
+
+export async function toggleFileEncryption(key) {
+  if (!navigator.onLine) {
+    showToast("you're offline", 'error');
+    return false;
+  }
+
+  const fileRecord = state.files.find((f) => f.key === key);
+  const encrypted = isEncryptedKey(key);
+  const origName = displayName(key);
+  const realName = baseDisplayName(key);
+  const { folder } = splitKeyPath(key);
+
+  if (!encrypted && fileRecord && Number(fileRecord.size) > MAX_ENCRYPT_SIZE - 128) {
+    showToast('files over 100 MB cannot be encrypted in browser', 'warning', 4200);
+    return false;
+  }
+
+  let encryptPass = null;
+  if (!encrypted) {
+    encryptPass = await obtainEncryptPassphrase({
+      title: 'encrypt file in-place',
+      desc: `encrypt "${origName}" with AES-256 and remove the unencrypted copy.`,
+      okText: 'encrypt now',
+    });
+    if (!encryptPass) return false;
+  }
+
+  if (state.dockHideTimer) {
+    clearTimeout(state.dockHideTimer);
+    state.dockHideTimer = null;
+  }
+
+  const controller = new AbortController();
+  const task = {
+    id: uid(),
+    kind: 'crypto',
+    displayLabel: encrypted ? `unlock: ${realName}` : `lock: ${origName}`,
+    sizeLabel: formatSize(Number(fileRecord?.size) || 0),
+    status: 'working',
+    statusText: 'fetching',
+    progress: 12,
+    speedText: '',
+    abortController: controller,
+  };
+  state.uploadQueue.push(task);
+  renderTaskItem(task);
+  $('upload-queue').classList.remove('hidden');
+  updateDockHeader();
+
+  try {
+    const dl = await api(`/download/${encodeKeyPath(key)}`, { signal: controller.signal });
+    const resp = await fetch(dl.url, { signal: controller.signal });
+    if (!resp.ok) throw new Error('Failed to fetch source file');
+    const sourceBuf = await resp.arrayBuffer();
+
+    let nextFile;
+    if (encrypted) {
+      task.progress = 45;
+      task.statusText = 'decrypting';
+      renderTaskItem(task);
+      const unlocked = await decryptWithSession(sourceBuf, realName, {
+        title: 'remove encryption',
+        desc: `enter passphrase to permanently store "${realName}" unencrypted.`,
+        okText: 'decrypt in-place',
+      });
+      if (!unlocked) {
+        task.status = 'cancelled';
+        renderTaskItem(task);
+        return false;
+      }
+      nextFile = new File([unlocked.plainBuf], realName, { type: guessMimeFromName(realName) });
+    } else {
+      task.progress = 45;
+      task.statusText = 'encrypting';
+      renderTaskItem(task);
+      nextFile = await encryptFile(new File([sourceBuf], origName), encryptPass);
+    }
+
+    task.progress = 70;
+    task.statusText = 'uploading';
+    renderTaskItem(task);
+
+    const presign = await api('/upload-url', {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({
+        filename: nextFile.name,
+        size: nextFile.size,
+        content_type: nextFile.type || 'application/octet-stream',
+        folder,
+      }),
+    });
+
+    const putRes = await fetch(presign.url, {
+      method: 'PUT',
+      headers: { 'Content-Type': presign.content_type },
+      body: nextFile,
+      signal: controller.signal,
+    });
+    if (!putRes.ok) throw new Error(`Upload failed (${putRes.status})`);
+
+    task.progress = 92;
+    task.statusText = 'cleaning';
+    renderTaskItem(task);
+
+    const delRes = await api(`/delete-file?key=${encodeURIComponent(key)}`, { method: 'DELETE' });
+    if (!encrypted && delRes && delRes.trash_key) {
+      await api('/trash/delete', {
+        method: 'POST',
+        body: JSON.stringify({ trash_keys: [delRes.trash_key], empty_all: false }),
+      }).catch(() => {});
+    }
+
+    task.status = 'done';
+    task.progress = 100;
+    task.sizeLabel = formatSize(nextFile.size);
+    renderTaskItem(task);
+    showToast(encrypted ? `${realName} decrypted in-place` : `${origName} encrypted in-place`, 'success');
+    playSound('success');
+    if (onFilesChangedCallback) onFilesChangedCallback();
+    return true;
+  } catch (err) {
+    if (err.name === 'AbortError' || task.status === 'cancelled') {
+      task.status = 'cancelled';
+      renderTaskItem(task);
+    } else if (err.message !== 'Unauthorized') {
+      task.status = 'error';
+      renderTaskItem(task);
+      showToast(err.message || 'Operation failed', 'error');
+      playSound('delete');
+    }
+    return false;
+  } finally {
+    encryptPass = null;
+    updateDockHeader();
+    scheduleDockAutoHide();
+  }
+}
+
 export async function downloadAsZip(fileObjects, zipName, stripPrefix = '') {
   if (!fileObjects || !fileObjects.length) {
     showToast('no files to zip', 'warning');
@@ -403,6 +762,20 @@ export async function downloadAsZip(fileObjects, zipName, stripPrefix = '') {
   if (!navigator.onLine) {
     showToast("you're offline — can't download now", 'error');
     return;
+  }
+
+  const totalBytes = fileObjects.reduce((acc, f) => acc + (Number(f.size) || 0), 0);
+  const isMobile = window.innerWidth <= 768 || window.matchMedia('(pointer: coarse)').matches;
+  const safeLimit = isMobile ? 150 * 1024 * 1024 : 350 * 1024 * 1024;
+  if (totalBytes > safeLimit) {
+    const ok = await showConfirm({
+      title: 'large ZIP archive',
+      message: `These files total ${formatSize(totalBytes)}. Packing them in browser memory may slow down or crash this tab. Continue anyway?`,
+      okText: 'continue anyway',
+      icon: '⚡',
+      danger: false,
+    });
+    if (!ok) return;
   }
 
   if (state.dockHideTimer) {

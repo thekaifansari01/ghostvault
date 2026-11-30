@@ -9,6 +9,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="description" content="GhostVault — your files, your rules, zero traces.">
 <title>GhostVault · your files, your rules</title>
+<link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/png" href="/assets/favicon.png">
 <link rel="apple-touch-icon" href="/assets/favicon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -31,6 +32,14 @@
 <div id="net-banner" class="net-banner hidden" role="status" aria-live="polite">
   <span class="net-dot"></span>
   <span id="net-text">you're offline — changes won't sync</span>
+</div>
+
+<div id="global-drop-overlay" class="global-drop-overlay hidden" aria-hidden="true">
+  <div class="global-drop-box">
+    <div class="global-drop-icon">☁️</div>
+    <strong>drop anywhere to upload</strong>
+    <span id="global-drop-target">into: stash (root)</span>
+  </div>
 </div>
 
 <section id="login-view" class="view login-view">
@@ -147,10 +156,20 @@
     </div>
 
     <div class="topbar-actions">
+      <button type="button" id="session-key-pill" class="session-key-pill hidden cursor-magnetic" title="Session passphrase unlocked in RAM — click to clear">
+        <span>🔓</span>
+        <span class="session-key-label">key active</span>
+      </button>
+
       <button type="button" class="search-trigger cursor-magnetic" id="search-trigger" aria-label="Command palette">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-        <span>commands</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span>jump or run</span>
         <kbd>⌘K</kbd>
+      </button>
+
+      <button type="button" id="shares-btn" class="btn-icon-ghost btn-icon-badge cursor-magnetic" aria-label="Active Ghost Links" title="active ghost links">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        <span id="shares-badge" class="topbar-badge hidden">0</span>
       </button>
 
       <button type="button" id="sound-btn" class="btn-icon-ghost cursor-magnetic" aria-label="Toggle Sound" title="sound">
@@ -197,13 +216,21 @@
         </div>
       </article>
 
-      <article class="stat-card cursor-magnetic" data-tilt data-tilt-max="2" data-tilt-speed="400">
+      <article id="stat-storage-card" class="stat-card stat-card-clickable cursor-magnetic" role="button" tabindex="0" aria-label="View storage breakdown and activity" data-tilt data-tilt-max="2" data-tilt-speed="400">
         <div class="stat-icon stat-icon-size">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
         </div>
         <div class="stat-body">
-          <div class="stat-label">storage</div>
+          <div class="stat-label-row">
+            <span class="stat-label">storage</span>
+            <span class="stat-quota-text" id="stat-quota-text">0% of 10 GB</span>
+          </div>
           <div class="stat-value" id="stat-size">0 B</div>
+          <div class="quota-bar" aria-hidden="true">
+            <span id="quota-bar-active" class="quota-seg quota-seg-active"></span>
+            <span id="quota-bar-trash" class="quota-seg quota-seg-trash"></span>
+            <span id="quota-bar-versions" class="quota-seg quota-seg-versions"></span>
+          </div>
         </div>
       </article>
     </section>
@@ -219,8 +246,8 @@
           </span>
         </div>
         <div class="upload-text">
-          <strong>drop files or folders here</strong>
-          <span>paste from clipboard · up to 100 MB per file</span>
+          <strong>drop files or folders anywhere</strong>
+          <span>paste files or text · up to 500 MB (100 MB encrypted)</span>
         </div>
         <div class="upload-quick-actions">
           <button type="button" id="btn-browse-files" class="chip-btn cursor-magnetic">browse files</button>
@@ -252,6 +279,10 @@
       <div class="vault-toolbar">
         <nav id="breadcrumb-bar" class="breadcrumb-bar" aria-label="Folder path"></nav>
         <div class="toolbar-btns">
+          <button type="button" id="btn-encrypt-toolbar" class="tool-btn tool-btn-encrypt cursor-magnetic" aria-pressed="false" title="Encrypt uploads in browser (AES-256)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>encrypt</span>
+          </button>
           <button type="button" id="btn-new-folder" class="tool-btn cursor-magnetic" title="New folder">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><path d="M12 10v6M9 13h6"/><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
             <span>folder</span>
@@ -274,7 +305,10 @@
 
       <div id="trash-banner" class="trash-banner hidden">
         <div class="trash-banner-text">
-          <strong>trash</strong>
+          <div class="trash-banner-head">
+            <strong>trash</strong>
+            <span id="trash-size-chip" class="trash-size-chip">0 B</span>
+          </div>
           <span>items auto-delete after 7 days</span>
         </div>
         <div class="trash-banner-actions">
@@ -288,7 +322,7 @@
           <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
         </svg>
         <input type="text" id="stash-search" class="stash-search-input"
-          placeholder="search your stash..."
+          placeholder="search your stash or #tag..."
           autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
           aria-label="Search files">
         <kbd class="stash-search-kbd">/</kbd>
@@ -302,6 +336,8 @@
       <div class="filter-bar" id="filter-bar">
         <div class="filter-pills" id="filter-pills" role="tablist" aria-label="Filter by type">
           <button type="button" class="filter-pill active cursor-magnetic" data-filter="all">all</button>
+          <button type="button" class="filter-pill cursor-magnetic" data-filter="pinned">pinned</button>
+          <button type="button" class="filter-pill cursor-magnetic" data-filter="recent">recent</button>
           <button type="button" class="filter-pill cursor-magnetic" data-filter="image">images</button>
           <button type="button" class="filter-pill cursor-magnetic" data-filter="code">code</button>
           <button type="button" class="filter-pill cursor-magnetic" data-filter="doc">docs</button>
@@ -313,6 +349,8 @@
           <svg class="icon-list hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
         </button>
       </div>
+
+      <div id="tag-filter-row" class="tag-filter-row hidden" aria-label="Filter by tag"></div>
 
       <div id="bulk-bar" class="bulk-bar hidden" role="region" aria-label="Bulk actions">
         <label class="bulk-select-all">
@@ -352,8 +390,8 @@
   <div class="modal-backdrop" id="cp-backdrop"></div>
   <div class="cp-content">
     <div class="cp-search-wrap">
-      <svg class="cp-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-      <input type="text" id="cp-input" placeholder="type a command..." autocomplete="off" spellcheck="false">
+      <svg class="cp-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input type="text" id="cp-input" placeholder="search files, folders, or commands..." autocomplete="off" spellcheck="false">
       <kbd class="cp-esc">ESC</kbd>
     </div>
     <div class="cp-results" id="cp-results"></div>
@@ -371,10 +409,20 @@
       </div>
       <div class="modal-header-actions">
         <button type="button" id="preview-mode-btn" class="preview-pill-btn hidden cursor-magnetic"></button>
+        <button type="button" id="preview-wrap-btn" class="preview-pill-btn hidden cursor-magnetic" title="Toggle word wrap">wrap</button>
+        <button type="button" id="preview-find-btn" class="btn-icon-ghost hidden cursor-magnetic" aria-label="Find in file" title="find (Ctrl+F)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        </button>
+        <button type="button" id="preview-pin" class="btn-icon-ghost cursor-magnetic" aria-label="Pin file" title="pin file">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+        </button>
+        <button type="button" id="preview-info" class="btn-icon-ghost cursor-magnetic" aria-label="File details" title="info & versions">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        </button>
         <button type="button" id="preview-edit" class="btn-icon-ghost hidden cursor-magnetic" aria-label="Edit file" title="edit">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M17 3a2.83 2.83 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
         </button>
-        <button type="button" id="preview-save" class="preview-pill-btn preview-save-btn hidden cursor-magnetic">save</button>
+        <button type="button" id="preview-save" class="preview-pill-btn preview-save-btn hidden cursor-magnetic" title="Save (Ctrl+S)">save</button>
         <button type="button" id="preview-cancel-edit" class="preview-pill-btn hidden cursor-magnetic">cancel</button>
         <button type="button" id="preview-share" class="btn-icon-ghost hidden cursor-magnetic" aria-label="Share link" title="share link">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
@@ -393,6 +441,13 @@
     <div id="preview-truncated-bar" class="preview-notice hidden">
       <span id="preview-truncated-text">showing partial preview</span>
     </div>
+    <div id="preview-find-bar" class="preview-find-bar hidden">
+      <input type="text" id="preview-find-input" class="preview-find-input" placeholder="find in file…" autocomplete="off" spellcheck="false">
+      <span id="preview-find-count" class="preview-find-count">0/0</span>
+      <button type="button" id="preview-find-prev" class="preview-pill-btn cursor-magnetic" aria-label="Previous match">↑</button>
+      <button type="button" id="preview-find-next" class="preview-pill-btn cursor-magnetic" aria-label="Next match">↓</button>
+      <button type="button" id="preview-find-close" class="preview-pill-btn cursor-magnetic" aria-label="Close find">✕</button>
+    </div>
     <div class="preview-stage">
       <button type="button" id="preview-prev" class="preview-nav preview-nav-prev hidden cursor-magnetic" aria-label="Previous file">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="m15 18-6-6 6-6"/></svg>
@@ -401,6 +456,22 @@
       <button type="button" id="preview-next" class="preview-nav preview-nav-next hidden cursor-magnetic" aria-label="Next file">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="m9 18 6-6-6-6"/></svg>
       </button>
+      <div id="preview-image-bar" class="preview-floating-bar hidden">
+        <button type="button" id="img-zoom-out" class="preview-float-btn cursor-magnetic" title="Zoom out">−</button>
+        <span id="img-zoom-level" class="preview-float-label">100%</span>
+        <button type="button" id="img-zoom-in" class="preview-float-btn cursor-magnetic" title="Zoom in">+</button>
+        <button type="button" id="img-rotate" class="preview-float-btn cursor-magnetic" title="Rotate 90°">↻</button>
+        <button type="button" id="img-reset" class="preview-float-btn cursor-magnetic" title="Reset view">1:1</button>
+        <button type="button" id="img-fullscreen" class="preview-float-btn cursor-magnetic" title="Fullscreen">⛶</button>
+      </div>
+      <div id="preview-pdf-bar" class="preview-floating-bar hidden">
+        <button type="button" id="pdf-prev" class="preview-float-btn cursor-magnetic" title="Previous page">‹</button>
+        <span id="pdf-page-info" class="preview-float-label">1 / 1</span>
+        <button type="button" id="pdf-next" class="preview-float-btn cursor-magnetic" title="Next page">›</button>
+        <button type="button" id="pdf-zoom-out" class="preview-float-btn cursor-magnetic" title="Zoom out">−</button>
+        <button type="button" id="pdf-zoom-in" class="preview-float-btn cursor-magnetic" title="Zoom in">+</button>
+        <button type="button" id="pdf-native-toggle" class="preview-float-btn cursor-magnetic" title="Switch renderer">native</button>
+      </div>
     </div>
   </div>
 </div>
@@ -513,21 +584,46 @@
   <div class="modal-backdrop" data-close-share></div>
   <div class="confirm-content wide-modal">
     <div class="confirm-icon">🔗</div>
-    <h4 id="share-title">ghost link</h4>
-    <p id="share-filename" class="rename-subtitle"></p>
-    <div class="ttl-pills" id="share-ttl-pills">
-      <button type="button" class="ttl-pill cursor-magnetic" data-ttl="600">10 min</button>
-      <button type="button" class="ttl-pill active cursor-magnetic" data-ttl="3600">1 hour</button>
-      <button type="button" class="ttl-pill cursor-magnetic" data-ttl="86400">24 hours</button>
+    <h4 id="share-title">ghost links</h4>
+
+    <div class="modal-tabs" role="tablist">
+      <button type="button" id="share-tab-new" class="modal-tab active cursor-magnetic" role="tab">new link</button>
+      <button type="button" id="share-tab-active" class="modal-tab cursor-magnetic" role="tab">active links (<span id="share-active-count">0</span>)</button>
     </div>
-    <div id="share-result-wrap" class="share-result-wrap hidden">
-      <input type="text" id="share-url-input" class="share-url-input" readonly>
-      <button type="button" id="share-copy-btn" class="btn-accent bulk-btn cursor-magnetic">copy</button>
+
+    <div id="share-panel-new">
+      <p id="share-filename" class="rename-subtitle"></p>
+      <div class="ttl-pills" id="share-ttl-pills">
+        <button type="button" class="ttl-pill cursor-magnetic" data-ttl="600">10m</button>
+        <button type="button" class="ttl-pill active cursor-magnetic" data-ttl="3600">1h</button>
+        <button type="button" class="ttl-pill cursor-magnetic" data-ttl="86400">24h</button>
+        <button type="button" class="ttl-pill cursor-magnetic" data-ttl="604800">7d</button>
+      </div>
+      <div class="share-options">
+        <label class="choice-check cursor-magnetic">
+          <input type="checkbox" id="share-burn-toggle">
+          <span>🔥 burn after 1 download</span>
+        </label>
+        <div class="input-wrap share-pw-wrap">
+          <input type="password" id="share-password-input" class="share-pw-input" placeholder="optional link password" autocomplete="new-password" maxlength="100">
+        </div>
+      </div>
+      <div id="share-result-wrap" class="share-result-wrap hidden">
+        <input type="text" id="share-url-input" class="share-url-input" readonly>
+        <button type="button" id="share-copy-btn" class="btn-accent bulk-btn cursor-magnetic">copy</button>
+      </div>
+      <p id="share-expiry-note" class="choice-filtered"></p>
+      <div class="confirm-actions">
+        <button type="button" class="btn-ghost cursor-magnetic" id="share-close">close</button>
+        <button type="button" class="btn-accent cursor-magnetic" id="share-generate-btn">generate link</button>
+      </div>
     </div>
-    <p id="share-expiry-note" class="choice-filtered"></p>
-    <div class="confirm-actions">
-      <button type="button" class="btn-ghost cursor-magnetic" id="share-close">close</button>
-      <button type="button" class="btn-accent cursor-magnetic" id="share-generate-btn">generate link</button>
+
+    <div id="share-panel-active" class="hidden">
+      <div id="share-active-list" class="share-active-list"></div>
+      <div class="confirm-actions">
+        <button type="button" class="btn-ghost cursor-magnetic" id="share-close-active">close</button>
+      </div>
     </div>
   </div>
 </div>
@@ -562,10 +658,120 @@
     <div id="crypto-confirm-wrap" class="input-wrap crypto-field hidden">
       <input type="password" id="crypto-confirm-input" placeholder="confirm passphrase" autocomplete="off">
     </div>
+    <label class="choice-check crypto-remember-row cursor-magnetic" id="crypto-remember-wrap">
+      <input type="checkbox" id="crypto-remember-check">
+      <span>remember for this session (RAM only)</span>
+    </label>
     <div id="crypto-error" class="error crypto-error" role="alert"></div>
     <div class="confirm-actions">
       <button type="button" class="btn-ghost cursor-magnetic" id="crypto-cancel">cancel</button>
       <button type="button" class="btn-accent cursor-magnetic" id="crypto-ok">continue</button>
+    </div>
+  </div>
+</div>
+
+<div id="storage-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="storage-modal-title">
+  <div class="modal-backdrop" data-close-storage></div>
+  <div class="modal-content info-modal-content">
+    <header class="modal-header">
+      <span id="storage-modal-title">storage &amp; activity</span>
+      <button type="button" id="storage-close" class="btn-icon-ghost cursor-magnetic" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="info-body">
+      <div class="modal-tabs" role="tablist">
+        <button type="button" id="storage-tab-overview" class="modal-tab active cursor-magnetic" role="tab">storage breakdown</button>
+        <button type="button" id="storage-tab-activity" class="modal-tab cursor-magnetic" role="tab">recent activity</button>
+      </div>
+
+      <div id="storage-panel-overview">
+        <div class="storage-summary-head">
+          <strong id="storage-summary-text">0 B / 10 GB</strong>
+          <span id="storage-summary-pct">0%</span>
+        </div>
+        <div class="quota-bar quota-bar-lg">
+          <span id="storage-modal-bar-active" class="quota-seg quota-seg-active"></span>
+          <span id="storage-modal-bar-trash" class="quota-seg quota-seg-trash"></span>
+          <span id="storage-modal-bar-versions" class="quota-seg quota-seg-versions"></span>
+        </div>
+        <div id="storage-legend" class="storage-legend"></div>
+
+        <h5 class="info-section-title">by category</h5>
+        <div id="storage-categories" class="storage-categories"></div>
+
+        <h5 class="info-section-title">largest files</h5>
+        <div id="storage-largest-list" class="storage-largest-list"></div>
+      </div>
+
+      <div id="storage-panel-activity" class="hidden">
+        <div id="storage-activity-list" class="storage-activity-list"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="info-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="info-title">
+  <div class="modal-backdrop" data-close-info></div>
+  <div class="modal-content info-modal-content">
+    <header class="modal-header">
+      <span id="info-title">file details</span>
+      <button type="button" id="info-close" class="btn-icon-ghost cursor-magnetic" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="info-body">
+      <div id="info-meta-grid" class="info-meta-grid"></div>
+
+      <div class="info-hash-row">
+        <div class="info-hash-text">
+          <span class="info-kv-label">sha-256</span>
+          <code id="info-hash-value">not computed</code>
+        </div>
+        <button type="button" id="info-hash-btn" class="preview-pill-btn cursor-magnetic">compute</button>
+      </div>
+
+      <div class="info-quick-actions">
+        <button type="button" id="info-pin-btn" class="btn-ghost bulk-btn cursor-magnetic">pin file</button>
+        <button type="button" id="info-crypto-btn" class="btn-ghost bulk-btn cursor-magnetic">🔒 encrypt</button>
+        <button type="button" id="info-raw-dl-btn" class="btn-ghost bulk-btn hidden cursor-magnetic">raw .gvenc</button>
+      </div>
+
+      <h5 class="info-section-title">tags</h5>
+      <div id="info-tags-chips" class="info-tags-chips"></div>
+      <div class="info-tag-add">
+        <input type="text" id="info-tag-input" class="info-tag-input" placeholder="add tag (e.g. college, keys)" maxlength="24" autocomplete="off" spellcheck="false">
+        <button type="button" id="info-tag-add-btn" class="btn-accent bulk-btn cursor-magnetic">add</button>
+      </div>
+
+      <h5 class="info-section-title">note</h5>
+      <div class="info-note-wrap">
+        <textarea id="info-note-input" class="info-note-input" rows="2" maxlength="500" placeholder="short note about this file..."></textarea>
+        <button type="button" id="info-note-save-btn" class="btn-ghost bulk-btn cursor-magnetic">save note</button>
+      </div>
+
+      <div id="info-versions-section">
+        <h5 class="info-section-title">saved snapshots</h5>
+        <div id="info-versions-list" class="info-versions-list"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="conflict-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="conflict-title">
+  <div class="modal-backdrop" data-close-conflict></div>
+  <div class="confirm-content wide-modal">
+    <div class="confirm-icon">⚡</div>
+    <h4 id="conflict-title">file already exists</h4>
+    <p id="conflict-message"></p>
+    <label class="choice-check cursor-magnetic" id="conflict-all-wrap">
+      <input type="checkbox" id="conflict-apply-all">
+      <span>apply to remaining conflicts</span>
+    </label>
+    <div class="confirm-actions">
+      <button type="button" class="btn-ghost cursor-magnetic" id="conflict-skip">skip</button>
+      <button type="button" class="btn-ghost cursor-magnetic" id="conflict-keep">keep both</button>
+      <button type="button" class="btn-accent cursor-magnetic" id="conflict-replace">replace</button>
     </div>
   </div>
 </div>

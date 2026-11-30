@@ -9,6 +9,7 @@ load_dotenv()
 
 import hashlib
 import hmac
+import html
 import json
 import mimetypes
 import re
@@ -16,10 +17,11 @@ import secrets
 import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import List
+from typing import Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 from urllib.request import Request as UrlRequest, urlopen
 
 import boto3
@@ -30,6 +32,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -73,7 +76,7 @@ B2_REGION = os.environ.get("B2_REGION") or (region_match.group(1) if region_matc
 
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_MINUTES = 15
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
 PARTIAL_TEXT_BYTES = 512 * 1024
 SNIFF_BYTES = 8192
@@ -81,12 +84,18 @@ PRESIGN_EXPIRY_SECONDS = 300
 MAX_BATCH_UPLOAD = 50
 MAX_BATCH_DOWNLOAD = 100
 MAX_BATCH_MUTATE = 100
-SHARE_TTL_OPTIONS = {600, 3600, 86400}
+SHARE_TTL_OPTIONS = {600, 3600, 86400, 604800}
+B2_MAX_WORKERS = 10
 
 AUTH_STATE_KEY = ".ghostvault_auth_state.json"
+META_STATE_KEY = ".ghostvault_meta.json"
 TRASH_PREFIX = ".trash/"
+VERSIONS_PREFIX = ".versions/"
 FOLDER_MARKER = ".gvkeep"
 TRASH_RETENTION_SECONDS = 7 * 86400
+MAX_VERSIONS_PER_FILE = 3
+MAX_ACTIVITY_LOG = 50
+MAX_TAGS_PER_FILE = 8
 
 MAX_LOGIN_ATTEMPTS = 5
 OTP_EXPIRY_SECONDS = 600
@@ -94,6 +103,8 @@ OTP_RESEND_COOLDOWN_SECONDS = 60
 OTP_MAX_ATTEMPTS = 5
 
 UUID_PREFIX_RE = re.compile(r"^[0-9a-f]{8}_(.+)$")
+SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
+TAG_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
 
 BLOCKED_EXTENSIONS = {
     "exe", "bat", "cmd", "com", "msi", "dll", "scr", "vbs", "vbe",
@@ -119,6 +130,80 @@ MEDIA_AUDIO_EXTENSIONS = {"mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"}
 OFFICE_PREVIEW_EXTENSIONS = {"docx", "xlsx", "xls"}
 ARCHIVE_PREVIEW_EXTENSIONS = {"zip"}
 
+SW_SCRIPT = """const SHELL_CACHE = 'gv-shell-v2';
+const SHARE_CACHE = 'gv-share-v1';
+const SHELL_ASSETS = ['/', '/style.css', '/assets/favicon.png'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {})),
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) => Promise.all(
+      keys
+        .filter((k) => k !== SHELL_CACHE && k !== SHARE_CACHE)
+        .map((k) => caches.delete(k)),
+    )),
+  );
+  self.clients.claim();
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  const url = new URL(req.url);
+
+  if (req.method === 'POST' && url.pathname === '/share-target') {
+    event.respondWith((async () => {
+      try {
+        const formData = await req.formData();
+        const title = String(formData.get('title') || '');
+        const text = String(formData.get('text') || '');
+        const sharedUrl = String(formData.get('url') || '');
+        const files = formData.getAll('files').filter((f) => f && typeof f.arrayBuffer === 'function' && f.size > 0);
+        const cache = await caches.open(SHARE_CACHE);
+        const manifest = [];
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const key = `/__shared_file_${Date.now()}_${i}`;
+          await cache.put(key, new Response(file, {
+            headers: { 'Content-Type': file.type || 'application/octet-stream' },
+          }));
+          manifest.push({ key, name: file.name || `shared_${i}`, type: file.type || 'application/octet-stream' });
+        }
+        await cache.put('/__shared_manifest', new Response(JSON.stringify({
+          title,
+          text,
+          url: sharedUrl,
+          files: manifest,
+          ts: Date.now(),
+        }), { headers: { 'Content-Type': 'application/json' } }));
+      } catch (_) {}
+      return Response.redirect('/?shared=1', 303);
+    })());
+    return;
+  }
+
+  if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/s/')) return;
+
+  event.respondWith(
+    fetch(req)
+      .then((res) => {
+        if (res && res.ok && (url.pathname === '/' || url.pathname.startsWith('/js/') || url.pathname.endsWith('.css') || url.pathname.startsWith('/assets/'))) {
+          const clone = res.clone();
+          caches.open(SHELL_CACHE).then((c) => c.put(req, clone)).catch(() => {});
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then((cached) => cached || caches.match('/'))),
+  );
+});
+"""
+
 s3 = boto3.client(
     "s3",
     endpoint_url=B2_ENDPOINT,
@@ -130,6 +215,7 @@ s3 = boto3.client(
         s3={"addressing_style": "path"},
         connect_timeout=10,
         read_timeout=20,
+        max_pool_connections=16,
     ),
 )
 
@@ -161,8 +247,11 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "font-src 'self' https://fonts.gstatic.com; "
             "connect-src 'self' https: blob:; "
             "frame-src https: data: blob:; "
+            "worker-src 'self' blob: https://cdnjs.cloudflare.com; "
+            "child-src 'self' blob:; "
             "object-src 'none'; "
-            "base-uri 'self';"
+            "base-uri 'self'; "
+            "form-action 'self';"
         )
         return response
 
@@ -179,6 +268,12 @@ def get_client_ip(request: Request) -> str:
         if ip:
             return ip
     return request.client.host if request.client else "unknown"
+
+
+def build_public_base_url(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
+    return f"{proto}://{host}".rstrip("/")
 
 
 def rate_limit(bucket: str, client_id: str, max_requests: int, window_seconds: int):
@@ -235,6 +330,193 @@ def save_auth_state(state: dict):
         raise HTTPException(status_code=503, detail="Failed to update auth state")
 
 
+def default_meta_state() -> dict:
+    return {
+        "pinned": [],
+        "tags": {},
+        "notes": {},
+        "shares": {},
+        "activity": [],
+    }
+
+
+def load_meta_state() -> dict:
+    base = default_meta_state()
+    try:
+        obj = s3.get_object(Bucket=B2_BUCKET_NAME, Key=META_STATE_KEY)
+        raw = obj["Body"].read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if isinstance(data.get("pinned"), list):
+                base["pinned"] = [str(k) for k in data["pinned"] if isinstance(k, str)]
+            if isinstance(data.get("tags"), dict):
+                base["tags"] = {
+                    str(k): [str(t) for t in v if isinstance(t, str)]
+                    for k, v in data["tags"].items()
+                    if isinstance(v, list)
+                }
+            if isinstance(data.get("notes"), dict):
+                base["notes"] = {
+                    str(k): str(v)
+                    for k, v in data["notes"].items()
+                    if isinstance(v, str)
+                }
+            if isinstance(data.get("shares"), dict):
+                base["shares"] = {
+                    str(k): v
+                    for k, v in data["shares"].items()
+                    if isinstance(v, dict)
+                }
+            if isinstance(data.get("activity"), list):
+                base["activity"] = [
+                    item for item in data["activity"] if isinstance(item, dict)
+                ][:MAX_ACTIVITY_LOG]
+        return base
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return base
+        raise HTTPException(status_code=503, detail="Metadata service error")
+    except BotoCoreError:
+        raise HTTPException(status_code=503, detail="Metadata service unreachable")
+    except (ValueError, TypeError):
+        return base
+
+
+def save_meta_state(meta: dict):
+    try:
+        s3.put_object(
+            Bucket=B2_BUCKET_NAME,
+            Key=META_STATE_KEY,
+            Body=json.dumps(meta).encode("utf-8"),
+            ContentType="application/json",
+        )
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to update metadata")
+
+
+def append_activity(meta: dict, action: str, target: str, detail: str = ""):
+    entry = {
+        "ts": int(time.time()),
+        "action": action,
+        "target": target[:200],
+        "detail": detail[:200],
+    }
+    activity = meta.get("activity")
+    if not isinstance(activity, list):
+        activity = []
+    activity.insert(0, entry)
+    meta["activity"] = activity[:MAX_ACTIVITY_LOG]
+
+
+def prune_expired_shares(meta: dict, now: Optional[int] = None) -> bool:
+    ts = int(time.time()) if now is None else now
+    shares = meta.get("shares", {})
+    expired = [sid for sid, item in shares.items() if int(item.get("expires_at", 0)) <= ts]
+    if not expired:
+        return False
+    for sid in expired:
+        shares.pop(sid, None)
+    return True
+
+
+def serialize_shares(meta: dict, base_url: str, active_keys: Optional[set] = None) -> List[dict]:
+    now = int(time.time())
+    out = []
+    for sid, item in meta.get("shares", {}).items():
+        exp = int(item.get("expires_at", 0))
+        if exp <= now:
+            continue
+        key = item.get("key", "")
+        if active_keys is not None and key not in active_keys:
+            continue
+        out.append({
+            "id": sid,
+            "url": f"{base_url}/s/{sid}",
+            "key": key,
+            "filename": item.get("filename") or extract_display_name(key),
+            "created_at": int(item.get("created_at", 0)),
+            "expires_at": exp,
+            "burn_after_read": bool(item.get("burn_after_read")),
+            "has_password": bool(item.get("has_password")),
+            "downloads": int(item.get("downloads", 0)),
+        })
+    out.sort(key=lambda x: x["created_at"], reverse=True)
+    return out
+
+
+def remap_meta_keys(meta: dict, key_map: Dict[str, str]) -> bool:
+    if not key_map:
+        return False
+    changed = False
+    pinned = meta.get("pinned", [])
+    new_pinned = []
+    for k in pinned:
+        nk = key_map.get(k, k)
+        if nk != k:
+            changed = True
+        if nk not in new_pinned:
+            new_pinned.append(nk)
+    meta["pinned"] = new_pinned
+
+    tags = meta.get("tags", {})
+    for old_k, new_k in key_map.items():
+        if old_k in tags:
+            tags[new_k] = tags.pop(old_k)
+            changed = True
+
+    notes = meta.get("notes", {})
+    for old_k, new_k in key_map.items():
+        if old_k in notes:
+            notes[new_k] = notes.pop(old_k)
+            changed = True
+
+    shares = meta.get("shares", {})
+    for item in shares.values():
+        old_k = item.get("key")
+        if old_k in key_map:
+            new_k = key_map[old_k]
+            item["key"] = new_k
+            item["filename"] = extract_display_name(new_k)
+            changed = True
+
+    return changed
+
+
+def clean_meta_on_trash(meta: dict, keys: set) -> bool:
+    if not keys:
+        return False
+    changed = False
+    pinned = meta.get("pinned", [])
+    new_pinned = [k for k in pinned if k not in keys]
+    if len(new_pinned) != len(pinned):
+        meta["pinned"] = new_pinned
+        changed = True
+
+    shares = meta.get("shares", {})
+    dead_shares = [sid for sid, item in shares.items() if item.get("key") in keys]
+    for sid in dead_shares:
+        shares.pop(sid, None)
+        changed = True
+    return changed
+
+
+def clean_meta_permanently(meta: dict, keys: set) -> bool:
+    if not keys:
+        return False
+    changed = clean_meta_on_trash(meta, keys)
+    tags = meta.get("tags", {})
+    notes = meta.get("notes", {})
+    for k in keys:
+        if k in tags:
+            tags.pop(k, None)
+            changed = True
+        if k in notes:
+            notes.pop(k, None)
+            changed = True
+    return changed
+
+
 def hash_otp(code: str) -> str:
     return hmac.new(JWT_SECRET.encode("utf-8"), code.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -275,7 +557,9 @@ def send_unlock_otp_email(to_email: str, code: str):
 def is_protected_key(key: str) -> bool:
     if not key:
         return True
-    if key == AUTH_STATE_KEY or key == ".trash" or key.startswith(TRASH_PREFIX):
+    if key in (AUTH_STATE_KEY, META_STATE_KEY, ".trash", ".versions"):
+        return True
+    if key.startswith(TRASH_PREFIX) or key.startswith(VERSIONS_PREFIX):
         return True
     leaf = key.rsplit("/", 1)[-1]
     return leaf == FOLDER_MARKER
@@ -296,7 +580,7 @@ def sanitize_folder_path(folder: str) -> str:
     safe_parts = []
     for part in parts:
         seg = part.replace("\x00", "").strip()
-        if not seg or seg in (".", "..", ".trash", AUTH_STATE_KEY, FOLDER_MARKER):
+        if not seg or seg in (".", "..", ".trash", ".versions", AUTH_STATE_KEY, META_STATE_KEY, FOLDER_MARKER):
             raise HTTPException(status_code=400, detail="Invalid folder path")
         if len(seg) > 120:
             raise HTTPException(status_code=400, detail="Folder name too long")
@@ -309,7 +593,7 @@ def sanitize_folder_path(folder: str) -> str:
 
 def sanitize_filename(name: str) -> str:
     safe = os.path.basename((name or "").replace("\\", "/")).replace("/", "_").replace("\x00", "").strip()
-    if not safe or safe in (".", "..", AUTH_STATE_KEY, FOLDER_MARKER, ".trash"):
+    if not safe or safe in (".", "..", AUTH_STATE_KEY, META_STATE_KEY, FOLDER_MARKER, ".trash", ".versions"):
         raise HTTPException(status_code=400, detail="Invalid file name")
     if len(safe) > 200:
         raise HTTPException(status_code=400, detail="File name too long")
@@ -383,6 +667,20 @@ def object_exists(key: str) -> bool:
         raise HTTPException(status_code=503, detail="Storage service unreachable")
 
 
+def folder_has_display_name(folder: str, target_name: str, exclude_key: str = "") -> bool:
+    prefix = f"{folder}/" if folder else ""
+    target_lower = target_name.lower()
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=prefix, Delimiter="/"):
+        for obj in page.get("Contents", []):
+            k = obj["Key"]
+            if k == exclude_key or is_protected_key(k):
+                continue
+            if extract_display_name(k).lower() == target_lower:
+                return True
+    return False
+
+
 def resolve_content_type(key: str, stored_type: str) -> str:
     ct = (stored_type or "").split(";")[0].strip().lower()
     if ct and ct != "application/octet-stream":
@@ -435,13 +733,63 @@ def decode_text_bytes(raw: bytes) -> str:
 
 
 def delete_keys_in_chunks(keys: List[str]):
-    unique = [k for k in dict.fromkeys(keys) if k and k != AUTH_STATE_KEY]
+    unique = [k for k in dict.fromkeys(keys) if k and k not in (AUTH_STATE_KEY, META_STATE_KEY)]
     for i in range(0, len(unique), 1000):
         chunk = unique[i : i + 1000]
         s3.delete_objects(
             Bucket=B2_BUCKET_NAME,
             Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True},
         )
+
+
+def parallel_copy_objects(tasks: List[Tuple[str, str, dict]]) -> Tuple[List[Tuple[str, str]], int]:
+    if not tasks:
+        return [], 0
+
+    def _copy(item: Tuple[str, str, dict]):
+        src_key, dst_key, extra = item
+        params = {
+            "Bucket": B2_BUCKET_NAME,
+            "CopySource": {"Bucket": B2_BUCKET_NAME, "Key": src_key},
+            "Key": dst_key,
+            "MetadataDirective": "COPY",
+        }
+        if extra:
+            params.update(extra)
+        s3.copy_object(**params)
+        return src_key, dst_key
+
+    succeeded: List[Tuple[str, str]] = []
+    failed = 0
+    workers = min(B2_MAX_WORKERS, len(tasks))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_copy, t) for t in tasks]
+        for fut in as_completed(futures):
+            try:
+                succeeded.append(fut.result())
+            except (ClientError, BotoCoreError):
+                failed += 1
+    return succeeded, failed
+
+
+def delete_versions_for_keys(orig_keys: List[str]):
+    to_delete = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for orig_key in dict.fromkeys(orig_keys):
+        if not orig_key or orig_key.endswith(f"/{FOLDER_MARKER}"):
+            continue
+        prefix = f"{VERSIONS_PREFIX}{orig_key}/"
+        try:
+            for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    to_delete.append(obj["Key"])
+        except (ClientError, BotoCoreError):
+            continue
+    if to_delete:
+        try:
+            delete_keys_in_chunks(to_delete)
+        except (ClientError, BotoCoreError):
+            pass
 
 
 def parse_trash_key(trash_key: str):
@@ -451,7 +799,7 @@ def parse_trash_key(trash_key: str):
     if "/" not in rest:
         return None
     ts_part, orig_key = rest.split("/", 1)
-    if not ts_part.isdigit() or not orig_key or orig_key == AUTH_STATE_KEY:
+    if not ts_part.isdigit() or not orig_key or orig_key in (AUTH_STATE_KEY, META_STATE_KEY):
         return None
     return int(ts_part), orig_key
 
@@ -466,6 +814,61 @@ def add_folder_ancestors(folder_set: set, folder_path: str):
             continue
         acc.append(seg)
         folder_set.add("/".join(acc))
+
+
+def render_share_page(
+    title: str,
+    heading: str,
+    message: str,
+    form_action: Optional[str] = None,
+    require_password: bool = False,
+    button_label: str = "download file",
+    error_text: str = "",
+    badge_text: str = "",
+) -> str:
+    safe_title = html.escape(title)
+    safe_heading = html.escape(heading)
+    safe_message = html.escape(message)
+    safe_error = html.escape(error_text)
+    safe_badge = html.escape(badge_text)
+    badge_html = f'<div class="badge">{safe_badge}</div>' if safe_badge else ""
+    error_html = f'<div class="err">{safe_error}</div>' if safe_error else ""
+    form_html = ""
+    if form_action:
+        pw_html = (
+            '<input type="password" name="password" placeholder="enter link password" required autofocus autocomplete="off">'
+            if require_password
+            else ""
+        )
+        form_html = (
+            f'<form method="POST" action="{html.escape(form_action)}">'
+            f"{pw_html}"
+            f'<button type="submit">{html.escape(button_label)}</button>'
+            "</form>"
+        )
+    return (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{safe_title} · GhostVault</title>"
+        "<style>"
+        "*{box-sizing:border-box;margin:0;padding:0}"
+        "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#050509;color:#f5f5fa;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background-image:radial-gradient(ellipse 60% 45% at 20% 10%,rgba(168,85,247,.18),transparent 65%),radial-gradient(ellipse 50% 45% at 85% 90%,rgba(34,211,238,.14),transparent 65%)}"
+        ".card{width:100%;max-width:420px;background:rgba(20,20,32,.85);border:1px solid rgba(255,255,255,.09);border-radius:22px;padding:34px 28px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.55)}"
+        ".brand{font-size:13px;letter-spacing:1.4px;text-transform:lowercase;color:#a855f7;margin-bottom:14px;font-weight:600}"
+        ".badge{display:inline-block;padding:5px 12px;border-radius:999px;font-size:11.5px;background:rgba(255,77,109,.14);border:1px solid rgba(255,77,109,.35);color:#fda4af;margin-bottom:14px}"
+        "h1{font-size:20px;font-weight:700;margin-bottom:10px;word-break:break-word}"
+        "p{font-size:13.5px;color:#9a9ab0;line-height:1.6;margin-bottom:20px;word-break:break-word}"
+        "form{display:flex;flex-direction:column;gap:12px}"
+        "input{width:100%;padding:14px 15px;background:rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.12);border-radius:10px;color:#f5f5fa;font-size:15px;outline:none}"
+        "input:focus{border-color:#a855f7;box-shadow:0 0 0 3px rgba(168,85,247,.18)}"
+        "button{width:100%;padding:14px 18px;border:none;border-radius:10px;background:linear-gradient(135deg,#a855f7,#ec4899 50%,#22d3ee);color:#fff;font-size:14.5px;font-weight:600;cursor:pointer}"
+        "button:hover{opacity:.93}"
+        ".err{margin-top:12px;color:#ff4d6d;font-size:13px}"
+        "</style></head><body><div class='card'>"
+        "<div class='brand'>ghostvault · ghost link</div>"
+        f"{badge_html}<h1>{safe_heading}</h1><p>{safe_message}</p>{form_html}{error_html}"
+        "</div></body></html>"
+    )
 
 
 class LoginRequest(BaseModel):
@@ -538,6 +941,32 @@ class TrashDeleteRequest(BaseModel):
 class ShareRequest(BaseModel):
     key: str
     expires_in: int = 3600
+    burn_after_read: bool = False
+    password: str = ""
+
+
+class PinRequest(BaseModel):
+    key: str
+    pinned: bool
+
+
+class TagsRequest(BaseModel):
+    key: str
+    tags: List[str]
+
+
+class FileNoteRequest(BaseModel):
+    key: str
+    note: str = ""
+
+
+class SnapshotRequest(BaseModel):
+    key: str
+
+
+class RestoreVersionRequest(BaseModel):
+    key: str
+    version_key: str
 
 
 def create_token(username: str) -> str:
@@ -601,6 +1030,54 @@ def build_presigned_upload(req: UploadUrlRequest) -> dict:
         "filename": safe_name,
         "folder": folder,
     }
+
+
+@app.get("/manifest.json")
+def pwa_manifest():
+    manifest = {
+        "name": "GhostVault",
+        "short_name": "GhostVault",
+        "description": "Your files, your rules, zero traces.",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#050509",
+        "theme_color": "#050509",
+        "icons": [
+            {"src": "/assets/favicon.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/assets/favicon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+        "share_target": {
+            "action": "/share-target",
+            "method": "POST",
+            "enctype": "multipart/form-data",
+            "params": {
+                "title": "title",
+                "text": "text",
+                "url": "url",
+                "files": [
+                    {"name": "files", "accept": ["*/*"]},
+                ],
+            },
+        },
+    }
+    return JSONResponse(
+        content=manifest,
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/sw.js")
+def pwa_service_worker():
+    return Response(
+        content=SW_SCRIPT,
+        media_type="application/javascript",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Service-Worker-Allowed": "/",
+        },
+    )
 
 
 @app.get("/api/health")
@@ -757,6 +1234,7 @@ def list_files(request: Request, user: str = Depends(verify_token)):
     expired_trash_keys = []
     total_size = 0
     trash_size = 0
+    versions_size = 0
     now = int(time.time())
 
     try:
@@ -764,12 +1242,16 @@ def list_files(request: Request, user: str = Depends(verify_token)):
         for page in paginator.paginate(Bucket=B2_BUCKET_NAME):
             for obj in page.get("Contents", []):
                 key = obj["Key"]
-                if key == AUTH_STATE_KEY:
+                if key in (AUTH_STATE_KEY, META_STATE_KEY):
                     continue
 
                 size = int(obj.get("Size", 0))
                 lm = obj.get("LastModified")
                 lm_iso = lm.astimezone(timezone.utc).isoformat() if lm else ""
+
+                if key.startswith(VERSIONS_PREFIX):
+                    versions_size += size
+                    continue
 
                 if key.startswith(TRASH_PREFIX):
                     parsed = parse_trash_key(key)
@@ -779,10 +1261,13 @@ def list_files(request: Request, user: str = Depends(verify_token)):
                     if now - deleted_at >= TRASH_RETENTION_SECONDS:
                         expired_trash_keys.append(key)
                         continue
+                    is_folder_entry = original_key.endswith(f"/{FOLDER_MARKER}")
                     trash_size += size
                     trash.append({
                         "trash_key": key,
                         "original_key": original_key,
+                        "is_folder": is_folder_entry,
+                        "folder_path": original_key[: -(len(FOLDER_MARKER) + 1)] if is_folder_entry else "",
                         "deleted_at": deleted_at,
                         "expires_at": deleted_at + TRASH_RETENTION_SECONDS,
                         "size": size,
@@ -805,10 +1290,26 @@ def list_files(request: Request, user: str = Depends(verify_token)):
         raise HTTPException(status_code=503, detail="Failed to list files")
 
     if expired_trash_keys:
+        expired_orig_keys = []
+        for tk in expired_trash_keys:
+            parsed = parse_trash_key(tk)
+            if parsed:
+                expired_orig_keys.append(parsed[1])
         try:
             delete_keys_in_chunks(expired_trash_keys)
         except (ClientError, BotoCoreError):
             pass
+        delete_versions_for_keys(expired_orig_keys)
+
+    meta = load_meta_state()
+    if prune_expired_shares(meta, now):
+        try:
+            save_meta_state(meta)
+        except HTTPException:
+            pass
+
+    active_key_set = {f["key"] for f in files}
+    base_url = build_public_base_url(request)
 
     files.sort(key=lambda x: x["last_modified"], reverse=True)
     trash.sort(key=lambda x: x["deleted_at"], reverse=True)
@@ -819,8 +1320,16 @@ def list_files(request: Request, user: str = Depends(verify_token)):
         "trash": trash,
         "total_size": total_size,
         "trash_size": trash_size,
+        "versions_size": versions_size,
         "count": len(files),
         "trash_count": len(trash),
+        "meta": {
+            "pinned": [k for k in meta.get("pinned", []) if k in active_key_set],
+            "tags": {k: v for k, v in meta.get("tags", {}).items() if k in active_key_set and v},
+            "notes": {k: v for k, v in meta.get("notes", {}).items() if k in active_key_set and v},
+            "shares": serialize_shares(meta, base_url, active_key_set),
+            "activity": meta.get("activity", [])[:MAX_ACTIVITY_LOG],
+        },
     }
 
 
@@ -856,7 +1365,14 @@ def create_overwrite_url(req: OverwriteUrlRequest, request: Request, user: str =
         )
 
     disp_name = extract_display_name(req.key)
-    content_type = (req.content_type or "").strip() or guess_content_type_for_name(disp_name)
+    if disp_name.lower().endswith(".gvenc"):
+        content_type = "application/octet-stream"
+    else:
+        guessed = guess_content_type_for_name(disp_name, fallback="")
+        if guessed and guessed != "application/octet-stream":
+            content_type = guessed
+        else:
+            content_type = (req.content_type or "").strip() or "application/octet-stream"
 
     try:
         url = s3.generate_presigned_url(
@@ -873,6 +1389,154 @@ def create_overwrite_url(req: OverwriteUrlRequest, request: Request, user: str =
         raise HTTPException(status_code=503, detail="Failed to generate save URL")
 
     return {"url": url, "key": req.key, "content_type": content_type}
+
+
+@app.post("/api/file/snapshot")
+def create_file_snapshot(req: SnapshotRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("upload", user, max_requests=120, window_seconds=3600)
+    head_object_or_404(req.key)
+
+    ts = int(time.time())
+    prefix = f"{VERSIONS_PREFIX}{req.key}/"
+    version_key = f"{prefix}{ts}"
+
+    try:
+        s3.copy_object(
+            Bucket=B2_BUCKET_NAME,
+            CopySource={"Bucket": B2_BUCKET_NAME, "Key": req.key},
+            Key=version_key,
+            MetadataDirective="COPY",
+        )
+        existing = []
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                existing.append(obj["Key"])
+
+        existing.sort(reverse=True)
+        if len(existing) > MAX_VERSIONS_PER_FILE:
+            delete_keys_in_chunks(existing[MAX_VERSIONS_PER_FILE:])
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to save file snapshot")
+
+    return {"status": "saved", "version_key": version_key, "ts": ts}
+
+
+@app.get("/api/file/versions")
+def list_file_versions(key: str, request: Request, user: str = Depends(verify_token)):
+    rate_limit("list", user, max_requests=180, window_seconds=3600)
+    head_object_or_404(key)
+
+    prefix = f"{VERSIONS_PREFIX}{key}/"
+    versions = []
+    try:
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                vk = obj["Key"]
+                suffix = vk[len(prefix) :]
+                if not suffix.isdigit():
+                    continue
+                lm = obj.get("LastModified")
+                versions.append({
+                    "version_key": vk,
+                    "ts": int(suffix),
+                    "size": int(obj.get("Size", 0)),
+                    "last_modified": lm.astimezone(timezone.utc).isoformat() if lm else "",
+                })
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to list versions")
+
+    versions.sort(key=lambda x: x["ts"], reverse=True)
+    return {"versions": versions}
+
+
+@app.post("/api/file/restore-version")
+def restore_file_version(req: RestoreVersionRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("upload", user, max_requests=60, window_seconds=3600)
+    head_object_or_404(req.key)
+
+    expected_prefix = f"{VERSIONS_PREFIX}{req.key}/"
+    if not req.version_key.startswith(expected_prefix) or not req.version_key[len(expected_prefix) :].isdigit():
+        raise HTTPException(status_code=400, detail="Invalid version reference")
+
+    if not object_exists(req.version_key):
+        raise HTTPException(status_code=404, detail="Version not found")
+
+    try:
+        s3.copy_object(
+            Bucket=B2_BUCKET_NAME,
+            CopySource={"Bucket": B2_BUCKET_NAME, "Key": req.version_key},
+            Key=req.key,
+            MetadataDirective="COPY",
+        )
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to restore version")
+
+    meta = load_meta_state()
+    append_activity(meta, "restore_version", extract_display_name(req.key))
+    save_meta_state(meta)
+
+    return {"status": "restored", "key": req.key}
+
+
+@app.post("/api/meta/pin")
+def set_file_pin(req: PinRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("meta", user, max_requests=180, window_seconds=3600)
+    head_object_or_404(req.key)
+
+    meta = load_meta_state()
+    pinned = meta.get("pinned", [])
+    if req.pinned:
+        if req.key not in pinned:
+            pinned.insert(0, req.key)
+    else:
+        pinned = [k for k in pinned if k != req.key]
+    meta["pinned"] = pinned
+    append_activity(meta, "pin" if req.pinned else "unpin", extract_display_name(req.key))
+    save_meta_state(meta)
+
+    return {"status": "ok", "pinned": req.pinned}
+
+
+@app.post("/api/meta/tags")
+def set_file_tags(req: TagsRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("meta", user, max_requests=180, window_seconds=3600)
+    head_object_or_404(req.key)
+
+    clean_tags = []
+    for raw in req.tags:
+        tag = TAG_SAFE_RE.sub("", str(raw or "").strip().lower())[:24]
+        if tag and tag not in clean_tags:
+            clean_tags.append(tag)
+        if len(clean_tags) >= MAX_TAGS_PER_FILE:
+            break
+
+    meta = load_meta_state()
+    if clean_tags:
+        meta["tags"][req.key] = clean_tags
+    else:
+        meta["tags"].pop(req.key, None)
+    append_activity(meta, "tags", extract_display_name(req.key), ", ".join(clean_tags))
+    save_meta_state(meta)
+
+    return {"status": "ok", "tags": clean_tags}
+
+
+@app.post("/api/meta/note")
+def set_file_note(req: FileNoteRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("meta", user, max_requests=180, window_seconds=3600)
+    head_object_or_404(req.key)
+
+    note = (req.note or "").strip()[:500]
+    meta = load_meta_state()
+    if note:
+        meta["notes"][req.key] = note
+    else:
+        meta["notes"].pop(req.key, None)
+    save_meta_state(meta)
+
+    return {"status": "ok", "note": note}
 
 
 @app.get("/api/download/{key:path}")
@@ -942,7 +1606,7 @@ def preview_file(key: str, request: Request, user: str = Depends(verify_token)):
     disp_name = extract_display_name(key)
     ext = extract_extension(disp_name)
 
-    def presign_inline(ct_override: str = None) -> str:
+    def presign_inline(ct_override: Optional[str] = None) -> str:
         params = {
             "Bucket": B2_BUCKET_NAME,
             "Key": key,
@@ -1109,6 +1773,10 @@ def create_folder(req: FolderPathRequest, request: Request, user: str = Depends(
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Failed to create folder")
 
+    meta = load_meta_state()
+    append_activity(meta, "folder_create", folder)
+    save_meta_state(meta)
+
     return {"status": "created", "path": folder}
 
 
@@ -1141,25 +1809,29 @@ def rename_folder(req: FolderRenameRequest, request: Request, user: str = Depend
         if not keys_to_move:
             raise HTTPException(status_code=404, detail="Folder not found")
 
-        copied_old = []
+        tasks = []
         for old_key in keys_to_move:
             suffix = old_key[len(old_prefix) :]
             new_key = f"{new_prefix}{suffix}"
-            s3.copy_object(
-                Bucket=B2_BUCKET_NAME,
-                CopySource={"Bucket": B2_BUCKET_NAME, "Key": old_key},
-                Key=new_key,
-                MetadataDirective="COPY",
-            )
-            copied_old.append(old_key)
+            tasks.append((old_key, new_key, {}))
 
-        delete_keys_in_chunks(copied_old)
+        succeeded, failed = parallel_copy_objects(tasks)
+        if succeeded:
+            delete_keys_in_chunks([old_k for old_k, _ in succeeded])
+            meta = load_meta_state()
+            key_map = {old_k: new_k for old_k, new_k in succeeded if not old_k.endswith(f"/{FOLDER_MARKER}")}
+            remap_meta_keys(meta, key_map)
+            append_activity(meta, "folder_rename", f"{old_path} -> {new_path}")
+            save_meta_state(meta)
+
+        if failed > 0:
+            raise HTTPException(status_code=503, detail="Some files could not be renamed. Refresh and retry.")
     except HTTPException:
         raise
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Failed to rename folder")
 
-    return {"status": "renamed", "path": new_path, "count": len(copied_old)}
+    return {"status": "renamed", "path": new_path, "count": len(succeeded)}
 
 
 @app.post("/api/folder/delete")
@@ -1171,7 +1843,6 @@ def delete_folder(req: FolderPathRequest, request: Request, user: str = Depends(
 
     prefix = f"{folder}/"
     ts = int(time.time())
-    moved_count = 0
 
     try:
         all_keys = []
@@ -1183,29 +1854,55 @@ def delete_folder(req: FolderPathRequest, request: Request, user: str = Depends(
         if not all_keys:
             raise HTTPException(status_code=404, detail="Folder not found")
 
-        to_delete = []
+        file_keys = []
+        marker_keys = []
         for key in all_keys:
             _, leaf = split_key_path(key)
             if leaf == FOLDER_MARKER:
-                to_delete.append(key)
-                continue
-            trash_key = f"{TRASH_PREFIX}{ts}/{key}"
-            s3.copy_object(
-                Bucket=B2_BUCKET_NAME,
-                CopySource={"Bucket": B2_BUCKET_NAME, "Key": key},
-                Key=trash_key,
-                MetadataDirective="COPY",
-            )
-            to_delete.append(key)
-            moved_count += 1
+                marker_keys.append(key)
+            else:
+                file_keys.append(key)
 
-        delete_keys_in_chunks(to_delete)
+        if file_keys:
+            tasks = [(k, f"{TRASH_PREFIX}{ts}/{k}", {}) for k in file_keys]
+            succeeded, failed = parallel_copy_objects(tasks)
+            to_delete = [old_k for old_k, _ in succeeded]
+            if failed == 0:
+                to_delete.extend(marker_keys)
+            if to_delete:
+                delete_keys_in_chunks(to_delete)
+
+            trashed_set = {old_k for old_k, _ in succeeded}
+            meta = load_meta_state()
+            clean_meta_on_trash(meta, trashed_set)
+            append_activity(meta, "folder_trash", folder, f"{len(trashed_set)} files")
+            save_meta_state(meta)
+
+            if failed > 0:
+                raise HTTPException(status_code=503, detail="Some files failed to move to trash. Refresh and retry.")
+
+            return {"status": "trashed", "path": folder, "count": len(trashed_set), "empty_folder": False}
+
+        top_marker = f"{folder}/{FOLDER_MARKER}"
+        source_marker = top_marker if top_marker in marker_keys else marker_keys[0]
+        trash_marker = f"{TRASH_PREFIX}{ts}/{top_marker}"
+        s3.copy_object(
+            Bucket=B2_BUCKET_NAME,
+            CopySource={"Bucket": B2_BUCKET_NAME, "Key": source_marker},
+            Key=trash_marker,
+            MetadataDirective="COPY",
+        )
+        delete_keys_in_chunks(marker_keys)
+
+        meta = load_meta_state()
+        append_activity(meta, "folder_trash", folder, "empty folder")
+        save_meta_state(meta)
+
+        return {"status": "trashed", "path": folder, "count": 0, "empty_folder": True}
     except HTTPException:
         raise
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Failed to delete folder")
-
-    return {"status": "trashed", "path": folder, "count": moved_count}
 
 
 @app.post("/api/rename")
@@ -1228,8 +1925,13 @@ def rename_file(req: RenameRequest, request: Request, user: str = Depends(verify
     if new_key == old_key:
         return {"status": "unchanged", "key": old_key}
 
-    if object_exists(new_key):
-        raise HTTPException(status_code=409, detail="A file with that name already exists")
+    try:
+        if folder_has_display_name(folder, safe_name, exclude_key=old_key):
+            raise HTTPException(status_code=409, detail="A file with that name already exists in this folder")
+    except HTTPException:
+        raise
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to validate file name")
 
     new_ct = guess_content_type_for_name(safe_name)
 
@@ -1249,6 +1951,11 @@ def rename_file(req: RenameRequest, request: Request, user: str = Depends(verify
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Copied file but failed to remove old entry")
 
+    meta = load_meta_state()
+    remap_meta_keys(meta, {old_key: new_key})
+    append_activity(meta, "rename", f"{extract_display_name(old_key)} -> {safe_name}")
+    save_meta_state(meta)
+
     return {"status": "renamed", "key": new_key}
 
 
@@ -1263,34 +1970,43 @@ def move_files(req: MoveRequest, request: Request, user: str = Depends(verify_to
     if len(keys) > MAX_BATCH_MUTATE:
         raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_MUTATE} files at once")
 
-    moved = []
-    old_to_delete = []
-
     try:
+        existing_in_target = set()
+        target_prefix = f"{target}/" if target else ""
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=target_prefix, Delimiter="/"):
+            for obj in page.get("Contents", []):
+                existing_in_target.add(obj["Key"])
+
+        tasks = []
         for old_key in keys:
             _, leaf = split_key_path(old_key)
             new_key = f"{target}/{leaf}" if target else leaf
             if new_key == old_key:
                 continue
-            if object_exists(new_key):
+            if new_key in existing_in_target:
                 disp = extract_display_name(old_key)
                 new_leaf = f"{uuid.uuid4().hex[:8]}_{disp}"
                 new_key = f"{target}/{new_leaf}" if target else new_leaf
+            existing_in_target.add(new_key)
+            tasks.append((old_key, new_key, {}))
 
-            s3.copy_object(
-                Bucket=B2_BUCKET_NAME,
-                CopySource={"Bucket": B2_BUCKET_NAME, "Key": old_key},
-                Key=new_key,
-                MetadataDirective="COPY",
-            )
-            old_to_delete.append(old_key)
-            moved.append({"from": old_key, "to": new_key})
+        succeeded, failed = parallel_copy_objects(tasks)
+        if succeeded:
+            delete_keys_in_chunks([old_k for old_k, _ in succeeded])
+            meta = load_meta_state()
+            remap_meta_keys(meta, {old_k: new_k for old_k, new_k in succeeded})
+            append_activity(meta, "move", f"{len(succeeded)} file(s)", target or "root")
+            save_meta_state(meta)
 
-        if old_to_delete:
-            delete_keys_in_chunks(old_to_delete)
+        if failed > 0:
+            raise HTTPException(status_code=503, detail="Some files failed to move. Refresh and retry.")
+    except HTTPException:
+        raise
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Move failed")
 
+    moved = [{"from": old_k, "to": new_k} for old_k, new_k in succeeded]
     return {"status": "moved", "count": len(moved), "moved": moved}
 
 
@@ -1313,6 +2029,11 @@ def delete_file(key: str, request: Request, user: str = Depends(verify_token)):
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Failed to move file to trash")
 
+    meta = load_meta_state()
+    clean_meta_on_trash(meta, {key})
+    append_activity(meta, "trash", extract_display_name(key))
+    save_meta_state(meta)
+
     return {"status": "trashed", "trash_key": trash_key}
 
 
@@ -1327,22 +2048,25 @@ def delete_bulk(req: BulkDeleteRequest, request: Request, user: str = Depends(ve
         raise HTTPException(status_code=400, detail=f"Too many files selected at once (max {MAX_BATCH_MUTATE})")
 
     ts = int(time.time())
-    trashed = []
     try:
-        for key in keys:
-            trash_key = f"{TRASH_PREFIX}{ts}/{key}"
-            s3.copy_object(
-                Bucket=B2_BUCKET_NAME,
-                CopySource={"Bucket": B2_BUCKET_NAME, "Key": key},
-                Key=trash_key,
-                MetadataDirective="COPY",
-            )
-            trashed.append(key)
-        delete_keys_in_chunks(trashed)
+        tasks = [(key, f"{TRASH_PREFIX}{ts}/{key}", {}) for key in keys]
+        succeeded, failed = parallel_copy_objects(tasks)
+        trashed_keys = [old_k for old_k, _ in succeeded]
+        if trashed_keys:
+            delete_keys_in_chunks(trashed_keys)
+            meta = load_meta_state()
+            clean_meta_on_trash(meta, set(trashed_keys))
+            append_activity(meta, "trash_bulk", f"{len(trashed_keys)} file(s)")
+            save_meta_state(meta)
+
+        if failed > 0:
+            raise HTTPException(status_code=503, detail="Some files failed to move to trash. Refresh and retry.")
+    except HTTPException:
+        raise
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Bulk trash failed")
 
-    return {"status": "trashed", "count": len(trashed)}
+    return {"status": "trashed", "count": len(trashed_keys)}
 
 
 @app.post("/api/trash/restore")
@@ -1355,35 +2079,39 @@ def restore_trash(req: TrashRestoreRequest, request: Request, user: str = Depend
     if len(trash_keys) > MAX_BATCH_MUTATE:
         raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_MUTATE} items at once")
 
-    restored = []
-    to_remove = []
     try:
+        tasks = []
         for tkey in trash_keys:
             parsed = parse_trash_key(tkey)
             if not parsed:
                 continue
             _, orig_key = parsed
-            dest_key = orig_key
-            if object_exists(dest_key):
-                folder, _ = split_key_path(orig_key)
-                disp = extract_display_name(orig_key)
-                new_leaf = f"{uuid.uuid4().hex[:8]}_{disp}"
-                dest_key = f"{folder}/{new_leaf}" if folder else new_leaf
+            if orig_key.endswith(f"/{FOLDER_MARKER}"):
+                dest_key = orig_key
+            else:
+                dest_key = orig_key
+                if object_exists(dest_key):
+                    folder, _ = split_key_path(orig_key)
+                    disp = extract_display_name(orig_key)
+                    new_leaf = f"{uuid.uuid4().hex[:8]}_{disp}"
+                    dest_key = f"{folder}/{new_leaf}" if folder else new_leaf
+            tasks.append((tkey, dest_key, {}))
 
-            s3.copy_object(
-                Bucket=B2_BUCKET_NAME,
-                CopySource={"Bucket": B2_BUCKET_NAME, "Key": tkey},
-                Key=dest_key,
-                MetadataDirective="COPY",
-            )
-            to_remove.append(tkey)
-            restored.append(dest_key)
+        succeeded, failed = parallel_copy_objects(tasks)
+        if succeeded:
+            delete_keys_in_chunks([tk for tk, _ in succeeded])
+            meta = load_meta_state()
+            append_activity(meta, "restore", f"{len(succeeded)} item(s)")
+            save_meta_state(meta)
 
-        if to_remove:
-            delete_keys_in_chunks(to_remove)
+        if failed > 0:
+            raise HTTPException(status_code=503, detail="Some items failed to restore. Refresh and retry.")
+    except HTTPException:
+        raise
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Restore failed")
 
+    restored = [dest_k for _, dest_k in succeeded]
     return {"status": "restored", "count": len(restored), "keys": restored}
 
 
@@ -1400,6 +2128,16 @@ def delete_trash(req: TrashDeleteRequest, request: Request, user: str = Depends(
                     all_trash.append(obj["Key"])
             if all_trash:
                 delete_keys_in_chunks(all_trash)
+                orig_keys = []
+                for tk in all_trash:
+                    parsed = parse_trash_key(tk)
+                    if parsed:
+                        orig_keys.append(parsed[1])
+                delete_versions_for_keys(orig_keys)
+                meta = load_meta_state()
+                clean_meta_permanently(meta, set(orig_keys))
+                append_activity(meta, "empty_trash", f"{len(all_trash)} item(s)")
+                save_meta_state(meta)
             return {"status": "emptied", "count": len(all_trash)}
 
         trash_keys = [k for k in dict.fromkeys(req.trash_keys) if parse_trash_key(k)]
@@ -1408,6 +2146,18 @@ def delete_trash(req: TrashDeleteRequest, request: Request, user: str = Depends(
         if len(trash_keys) > MAX_BATCH_MUTATE:
             raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_MUTATE} items at once")
         delete_keys_in_chunks(trash_keys)
+
+        orig_keys = []
+        for tk in trash_keys:
+            parsed = parse_trash_key(tk)
+            if parsed:
+                orig_keys.append(parsed[1])
+        delete_versions_for_keys(orig_keys)
+        meta = load_meta_state()
+        clean_meta_permanently(meta, set(orig_keys))
+        append_activity(meta, "purge", f"{len(trash_keys)} item(s)")
+        save_meta_state(meta)
+
         return {"status": "deleted", "count": len(trash_keys)}
     except HTTPException:
         raise
@@ -1424,24 +2174,235 @@ def create_share_link(req: ShareRequest, request: Request, user: str = Depends(v
 
     head_object_or_404(req.key)
     disp_name = extract_display_name(req.key)
-    disposition = build_content_disposition(disp_name, inline=False)
+    raw_password = (req.password or "").strip()
+    if raw_password and len(raw_password) > 100:
+        raise HTTPException(status_code=400, detail="Link password too long")
 
+    now = int(time.time())
+    expires_at = now + req.expires_in
+    share_id = secrets.token_urlsafe(7)
+    pass_hash = ph.hash(raw_password) if raw_password else ""
+
+    meta = load_meta_state()
+    prune_expired_shares(meta, now)
+    while share_id in meta["shares"]:
+        share_id = secrets.token_urlsafe(7)
+
+    meta["shares"][share_id] = {
+        "key": req.key,
+        "filename": disp_name,
+        "created_at": now,
+        "expires_at": expires_at,
+        "burn_after_read": bool(req.burn_after_read),
+        "has_password": bool(raw_password),
+        "pass_hash": pass_hash,
+        "downloads": 0,
+    }
+    append_activity(meta, "share", disp_name, "burn" if req.burn_after_read else "")
+    save_meta_state(meta)
+
+    base_url = build_public_base_url(request)
+    return {
+        "id": share_id,
+        "url": f"{base_url}/s/{share_id}",
+        "expires_in": req.expires_in,
+        "expires_at": expires_at,
+        "filename": disp_name,
+        "burn_after_read": bool(req.burn_after_read),
+        "has_password": bool(raw_password),
+    }
+
+
+@app.get("/api/shares")
+def list_shares(request: Request, user: str = Depends(verify_token)):
+    rate_limit("share", user, max_requests=120, window_seconds=3600)
+    meta = load_meta_state()
+    if prune_expired_shares(meta):
+        save_meta_state(meta)
+    base_url = build_public_base_url(request)
+    return {"shares": serialize_shares(meta, base_url)}
+
+
+@app.delete("/api/share/{share_id}")
+def revoke_share_link(share_id: str, request: Request, user: str = Depends(verify_token)):
+    rate_limit("share", user, max_requests=120, window_seconds=3600)
+    if not SHARE_ID_RE.fullmatch(share_id or ""):
+        raise HTTPException(status_code=404, detail="Share link not found")
+
+    meta = load_meta_state()
+    removed = meta["shares"].pop(share_id, None)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Share link not found")
+
+    append_activity(meta, "revoke_share", removed.get("filename") or share_id)
+    save_meta_state(meta)
+    return {"status": "revoked", "id": share_id}
+
+
+def build_share_download_url(key: str, filename: str) -> str:
+    disposition = build_content_disposition(filename, inline=False)
     try:
-        url = s3.generate_presigned_url(
+        return s3.generate_presigned_url(
             "get_object",
             Params={
                 "Bucket": B2_BUCKET_NAME,
-                "Key": req.key,
+                "Key": key,
                 "ResponseContentDisposition": disposition,
             },
-            ExpiresIn=req.expires_in,
+            ExpiresIn=60,
         )
     except (ClientError, BotoCoreError):
-        raise HTTPException(status_code=503, detail="Failed to generate share link")
+        raise HTTPException(status_code=503, detail="Failed to prepare download")
 
-    return {
-        "url": url,
-        "expires_in": req.expires_in,
-        "expires_at": int(time.time()) + req.expires_in,
-        "filename": disp_name,
-    }
+
+@app.get("/s/{share_id}")
+def access_share_get(share_id: str, request: Request):
+    client_ip = get_client_ip(request)
+    rate_limit("public_share_get", client_ip, max_requests=40, window_seconds=300)
+
+    if not SHARE_ID_RE.fullmatch(share_id or ""):
+        return HTMLResponse(
+            render_share_page("Link Not Found", "link unavailable", "This Ghost Link is invalid or has already expired."),
+            status_code=404,
+        )
+
+    meta = load_meta_state()
+    item = meta["shares"].get(share_id)
+    now = int(time.time())
+    if not item or int(item.get("expires_at", 0)) <= now:
+        if item:
+            meta["shares"].pop(share_id, None)
+            try:
+                save_meta_state(meta)
+            except HTTPException:
+                pass
+        return HTMLResponse(
+            render_share_page("Link Expired", "ghost link expired", "This link has expired, was revoked, or has already been burned."),
+            status_code=410,
+        )
+
+    key = item.get("key", "")
+    filename = item.get("filename") or extract_display_name(key)
+    has_pw = bool(item.get("has_password"))
+    burn = bool(item.get("burn_after_read"))
+
+    if has_pw or burn:
+        badge = "one-time link · burns after download" if burn else "password protected"
+        msg = (
+            f'Enter the password to download "{filename}".'
+            if has_pw
+            else f'Click below to download "{filename}". This link self-destructs right after.'
+        )
+        return HTMLResponse(
+            render_share_page(
+                title=filename,
+                heading=filename,
+                message=msg,
+                form_action=f"/s/{share_id}",
+                require_password=has_pw,
+                button_label="unlock & download" if has_pw else "download now",
+                badge_text=badge,
+            ),
+            status_code=200,
+        )
+
+    if not object_exists(key):
+        meta["shares"].pop(share_id, None)
+        try:
+            save_meta_state(meta)
+        except HTTPException:
+            pass
+        return HTMLResponse(
+            render_share_page("File Removed", "file no longer available", "The file behind this link was removed by the owner."),
+            status_code=410,
+        )
+
+    url = build_share_download_url(key, filename)
+    item["downloads"] = int(item.get("downloads", 0)) + 1
+    try:
+        save_meta_state(meta)
+    except HTTPException:
+        pass
+    return RedirectResponse(url=url, status_code=302)
+
+
+@app.post("/s/{share_id}")
+async def access_share_post(share_id: str, request: Request):
+    client_ip = get_client_ip(request)
+    rate_limit("public_share_post", client_ip, max_requests=25, window_seconds=300)
+
+    if not SHARE_ID_RE.fullmatch(share_id or ""):
+        return HTMLResponse(
+            render_share_page("Link Not Found", "link unavailable", "This Ghost Link is invalid or has already expired."),
+            status_code=404,
+        )
+
+    raw_body = (await request.body()).decode("utf-8", errors="replace")
+    parsed_form = parse_qs(raw_body)
+    submitted_pw = (parsed_form.get("password", [""])[0] or "").strip()
+
+    meta = load_meta_state()
+    item = meta["shares"].get(share_id)
+    now = int(time.time())
+    if not item or int(item.get("expires_at", 0)) <= now:
+        if item:
+            meta["shares"].pop(share_id, None)
+            try:
+                save_meta_state(meta)
+            except HTTPException:
+                pass
+        return HTMLResponse(
+            render_share_page("Link Expired", "ghost link expired", "This link has expired, was revoked, or has already been burned."),
+            status_code=410,
+        )
+
+    key = item.get("key", "")
+    filename = item.get("filename") or extract_display_name(key)
+    has_pw = bool(item.get("has_password"))
+    burn = bool(item.get("burn_after_read"))
+
+    if has_pw:
+        valid_pw = False
+        pass_hash = item.get("pass_hash", "")
+        if pass_hash and submitted_pw:
+            try:
+                valid_pw = bool(ph.verify(pass_hash, submitted_pw))
+            except (VerifyMismatchError, VerificationError):
+                valid_pw = False
+        if not valid_pw:
+            badge = "one-time link · burns after download" if burn else "password protected"
+            return HTMLResponse(
+                render_share_page(
+                    title=filename,
+                    heading=filename,
+                    message=f'Enter the password to download "{filename}".',
+                    form_action=f"/s/{share_id}",
+                    require_password=True,
+                    button_label="unlock & download",
+                    error_text="Incorrect password. Please try again.",
+                    badge_text=badge,
+                ),
+                status_code=401,
+            )
+
+    if not object_exists(key):
+        meta["shares"].pop(share_id, None)
+        try:
+            save_meta_state(meta)
+        except HTTPException:
+            pass
+        return HTMLResponse(
+            render_share_page("File Removed", "file no longer available", "The file behind this link was removed by the owner."),
+            status_code=410,
+        )
+
+    url = build_share_download_url(key, filename)
+    if burn:
+        meta["shares"].pop(share_id, None)
+    else:
+        item["downloads"] = int(item.get("downloads", 0)) + 1
+    try:
+        save_meta_state(meta)
+    except HTTPException:
+        pass
+    return RedirectResponse(url=url, status_code=303)
