@@ -35,6 +35,7 @@ import {
 
 const loginView = $('login-view');
 const appView = $('app-view');
+const topbar = appView?.querySelector('.topbar');
 const loginForm = $('login-form');
 const loginError = $('login-error');
 const loginBtn = $('login-btn');
@@ -430,10 +431,17 @@ async function consumeSharedTargetPayload() {
   } catch (_) {}
 }
 
+function updateTopbarScroll() {
+  if (!topbar) return;
+  const scrolled = !appView.classList.contains('hidden') && window.scrollY > 12;
+  topbar.classList.toggle('scrolled', scrolled);
+}
+
 function showApp() {
   transitionView(() => {
     loginView.classList.add('hidden');
     appView.classList.remove('hidden');
+    updateTopbarScroll();
   });
   state.query = '';
   state.currentFolder = '';
@@ -474,6 +482,7 @@ function doLogout(message = '', instant = false) {
   if (instant) switchToLogin();
   else transitionView(switchToLogin);
 
+  topbar?.classList.remove('scrolled');
   loginError.textContent = message || '';
   destroyTiltIn(filesList);
   filesList.innerHTML = '';
@@ -1954,7 +1963,7 @@ async function handleFolderEntries(entries, targetFolder = state.currentFolder) 
 }
 
 function focusStashSearch() {
-  const y = stashSearchWrap.getBoundingClientRect().top + window.scrollY - 100;
+  const y = stashSearchWrap.getBoundingClientRect().top + window.scrollY - 114;
   window.scrollTo({ top: y, behavior: 'smooth' });
   setTimeout(() => {
     stashSearch.focus();
@@ -3146,6 +3155,7 @@ document.addEventListener('keydown', (e) => {
 
 window.addEventListener('online', updateNetworkStatus);
 window.addEventListener('offline', updateNetworkStatus);
+window.addEventListener('scroll', updateTopbarScroll, { passive: true });
 
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || !state.token || appView.classList.contains('hidden')) return;
