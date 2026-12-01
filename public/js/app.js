@@ -80,6 +80,8 @@ const cpResults = $('cp-results');
 const globalDropOverlay = $('global-drop-overlay');
 const globalDropTarget = $('global-drop-target');
 
+const ICON_MORE = '<svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
+
 let thumbObserver = null;
 let pendingThumbKeys = new Set();
 let thumbBatchTimer = null;
@@ -313,6 +315,7 @@ function closeAllModals() {
   closeShareModal();
   closeStorageModal();
   closeInfoModal();
+  closeFileSheet();
   cpModal.classList.add('hidden');
   cpInput.value = '';
   globalDragDepth = 0;
@@ -611,6 +614,7 @@ function updateTrashUI() {
   $('btn-trash-toggle').classList.toggle('active', state.trashMode);
   $('filter-bar').classList.toggle('hidden', state.trashMode);
   $('upload-zone').classList.toggle('hidden', state.trashMode);
+  $('fab-upload')?.classList.toggle('hidden', state.trashMode);
   $('stash-heading').textContent = state.trashMode ? 'trash bin' : 'your stash';
   bulkDownload.classList.toggle('hidden', state.trashMode);
   bulkMove.classList.toggle('hidden', state.trashMode);
@@ -899,6 +903,7 @@ function renderStashItems(subfolders, files, query) {
             <button type="button" class="del-btn folder-del-btn" title="delete folder" aria-label="Delete ${escapeHtml(dir.name)}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
             </button>
+            <button type="button" class="more-btn" title="more actions" aria-label="More actions for ${escapeHtml(dir.name)}">${ICON_MORE}</button>
           </div>
         </div>`;
     }
@@ -921,6 +926,7 @@ function renderStashItems(subfolders, files, query) {
           <button type="button" class="del-btn folder-del-btn" title="delete folder" aria-label="Delete ${escapeHtml(dir.name)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
           </button>
+          <button type="button" class="more-btn" title="more actions" aria-label="More actions for ${escapeHtml(dir.name)}">${ICON_MORE}</button>
         </div>
       </div>`;
   }).join('');
@@ -969,6 +975,7 @@ function renderStashItems(subfolders, files, query) {
         <button type="button" class="del-btn" title="move to trash" aria-label="Delete ${escapeHtml(name)}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
         </button>
+        <button type="button" class="more-btn" title="more actions" aria-label="More actions for ${escapeHtml(name)}">${ICON_MORE}</button>
       </div>`;
 
     if (isGrid) {
@@ -979,7 +986,7 @@ function renderStashItems(subfolders, files, query) {
             <span class="grid-thumb-fallback">${meta.icon}</span>
             ${isImgThumb ? `<img class="grid-thumb-img" data-thumb-key="${escapeHtml(f.key)}" alt="">` : ''}
           </div>
-          <div class="file-info">
+          <div class="file-info" data-open-preview>
             <span class="file-name" title="${escapeHtml(name)}">${nameHtml}</span>
             <span class="file-meta">
               <span>${sizeStr}</span>
@@ -994,8 +1001,8 @@ function renderStashItems(subfolders, files, query) {
     return `
       <div class="file-row${isSelected ? ' selected' : ''}${isBusy ? ' busy' : ''}" tabindex="0" draggable="true" data-key="${escapeHtml(f.key)}" style="animation-delay:${delay}ms">
         <input type="checkbox" class="file-check" aria-label="Select ${escapeHtml(name)}"${isSelected ? ' checked' : ''}>
-        <div class="file-icon-wrap ${meta.cls}">${meta.icon}</div>
-        <div class="file-info">
+        <div class="file-icon-wrap ${meta.cls}" data-open-preview>${meta.icon}</div>
+        <div class="file-info" data-open-preview>
           <span class="file-name" title="${escapeHtml(name)}">${nameHtml}</span>
           <span class="file-meta">
             <span>${sizeStr}</span>
@@ -1776,6 +1783,164 @@ function closeInfoModal() {
   }
 }
 
+let sheetCleanup = null;
+
+function closeFileSheet() {
+  const modal = $('file-sheet-modal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  modal.classList.add('hidden');
+  $('file-sheet-actions').innerHTML = '';
+  if (sheetCleanup) sheetCleanup();
+  sheetCleanup = null;
+  if (state.lastFocused && document.contains(state.lastFocused)) {
+    try { state.lastFocused.focus(); } catch (_) {}
+  }
+}
+
+function renderActionSheet({ icon, iconCls, title, subtitle, actions }) {
+  const modal = $('file-sheet-modal');
+  const iconEl = $('file-sheet-icon');
+  const actionsEl = $('file-sheet-actions');
+  state.lastFocused = document.activeElement;
+  iconEl.className = `file-icon-wrap ${iconCls || ''}`.trim();
+  iconEl.textContent = icon;
+  $('file-sheet-title').textContent = title;
+  $('file-sheet-sub').textContent = subtitle;
+  actionsEl.innerHTML = actions.map((a, idx) => `
+    <button type="button" class="sheet-action-btn${a.danger ? ' sheet-action-danger' : ''}" data-sheet-idx="${idx}">
+      ${a.svg}
+      <span>${escapeHtml(a.label)}</span>
+    </button>
+  `).join('');
+
+  actionsEl.querySelectorAll('[data-sheet-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const act = actions[Number(btn.dataset.sheetIdx)];
+      closeFileSheet();
+      if (act && typeof act.run === 'function') {
+        playSound('pop');
+        act.run();
+      }
+    });
+  });
+
+  modal.classList.remove('hidden');
+  if (sheetCleanup) sheetCleanup();
+  sheetCleanup = trapFocus(modal);
+  setTimeout(() => $('file-sheet-close').focus(), 40);
+}
+
+function openFileSheet(key) {
+  const file = state.files.find((f) => f.key === key);
+  if (!file) return;
+  const name = displayName(key);
+  const { folder } = splitKeyPath(key);
+  const meta = getFileMeta(name);
+  const encrypted = isEncryptedKey(key);
+  const pinned = isPinned(key);
+  const subParts = [formatSize(Number(file.size) || 0), relativeTime(file.last_modified)];
+  if (folder) subParts.push(folder);
+
+  const actions = [
+    {
+      label: 'preview',
+      svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+      run: () => previewFile(key),
+    },
+    {
+      label: encrypted ? 'decrypt & download' : 'download',
+      svg: ICON_DL,
+      run: () => downloadFile(key),
+    },
+    {
+      label: pinned ? 'unpin file' : 'pin file',
+      svg: `<svg viewBox="0 0 24 24" fill="${pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`,
+      run: () => togglePinAction(key),
+    },
+  ];
+
+  if (!encrypted) {
+    actions.push({
+      label: 'create ghost link',
+      svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
+      run: () => openShareModal(key, 'new'),
+    });
+  }
+
+  actions.push(
+    {
+      label: 'details, tags & snapshots',
+      svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
+      run: () => openInfoModal(key),
+    },
+    {
+      label: 'move to folder',
+      svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M12 10v6"/><path d="m15 13-3-3-3 3"/></svg>',
+      run: () => moveFilesAction([key]),
+    },
+    {
+      label: 'rename',
+      svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M17 3a2.83 2.83 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
+      run: () => renameFile(key),
+    },
+    {
+      label: 'move to trash',
+      danger: true,
+      svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+      run: () => deleteFile(key),
+    },
+  );
+
+  renderActionSheet({
+    icon: meta.icon,
+    iconCls: meta.cls,
+    title: name,
+    subtitle: subParts.join(' · '),
+    actions,
+  });
+}
+
+function openFolderSheet(folderPath) {
+  const dir = state.visibleFolders.find((d) => d.path === folderPath);
+  const name = dir ? dir.name : folderPath.split('/').pop();
+  const count = dir ? dir.fileCount : 0;
+  const totalSize = dir ? dir.totalSize : 0;
+
+  renderActionSheet({
+    icon: '📁',
+    iconCls: 'file-icon-folder',
+    title: name,
+    subtitle: `${count} ${count === 1 ? 'file' : 'files'} · ${formatSize(totalSize)}`,
+    actions: [
+      {
+        label: 'open folder',
+        svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>',
+        run: () => {
+          state.currentFolder = folderPath;
+          state.selectedKeys.clear();
+          applyFilter();
+        },
+      },
+      {
+        label: 'download as zip',
+        svg: ICON_DL,
+        run: () => downloadFolderAction(folderPath),
+      },
+      {
+        label: 'rename folder',
+        svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M17 3a2.83 2.83 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
+        run: () => renameFolderAction(folderPath),
+      },
+      {
+        label: 'move folder to trash',
+        danger: true,
+        svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+        run: () => deleteFolderAction(folderPath),
+      },
+    ],
+  });
+}
+
 async function handleFolderEntries(entries, targetFolder = state.currentFolder) {
   if (!entries.length) return;
   const choice = await promptFolderChoice(entries);
@@ -1986,6 +2151,7 @@ function isAnyModalOpen() {
     || !$('crypto-modal').classList.contains('hidden')
     || !$('storage-modal').classList.contains('hidden')
     || !$('info-modal').classList.contains('hidden')
+    || !$('file-sheet-modal').classList.contains('hidden')
     || !$('conflict-modal').classList.contains('hidden');
 }
 
@@ -2076,6 +2242,9 @@ $('storage-tab-activity').addEventListener('click', () => { playSound('pop'); sw
 
 $('info-close').addEventListener('click', closeInfoModal);
 $('info-modal').querySelector('[data-close-info]').addEventListener('click', closeInfoModal);
+
+$('file-sheet-close').addEventListener('click', closeFileSheet);
+$('file-sheet-modal').querySelector('[data-close-sheet]').addEventListener('click', closeFileSheet);
 
 $('info-pin-btn').addEventListener('click', () => {
   if (infoKey) togglePinAction(infoKey);
@@ -2507,6 +2676,7 @@ filesList.addEventListener('click', (e) => {
       if (btn.classList.contains('folder-zip-btn')) downloadFolderAction(folderPath);
       else if (btn.classList.contains('folder-rename-btn')) renameFolderAction(folderPath);
       else if (btn.classList.contains('folder-del-btn')) deleteFolderAction(folderPath);
+      else if (btn.classList.contains('more-btn')) openFolderSheet(folderPath);
       return;
     }
     state.currentFolder = folderPath;
@@ -2540,6 +2710,7 @@ filesList.addEventListener('click', (e) => {
     else if (btn.classList.contains('move-btn')) moveFilesAction([key]);
     else if (btn.classList.contains('rename-btn')) renameFile(key);
     else if (btn.classList.contains('del-btn')) deleteFile(key);
+    else if (btn.classList.contains('more-btn')) openFileSheet(key);
     return;
   }
 
@@ -2889,6 +3060,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (!$('crypto-modal').classList.contains('hidden')) closeCryptoModal(null);
       else if (!$('conflict-modal').classList.contains('hidden')) closeConflictModal({ action: 'skip', applyAll: false });
+      else if (!$('file-sheet-modal').classList.contains('hidden')) closeFileSheet();
       else if (!$('info-modal').classList.contains('hidden')) closeInfoModal();
       else if (!$('storage-modal').classList.contains('hidden')) closeStorageModal();
       else if (!$('confirm-modal').classList.contains('hidden')) closeConfirm(false);

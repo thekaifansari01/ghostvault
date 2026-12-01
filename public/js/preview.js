@@ -362,9 +362,16 @@ function renderImageViewer(url, alt) {
   $('img-zoom-level').textContent = '100%';
 
   const stage = $('img-viewer-stage');
+  const pointers = new Map();
   let dragging = false;
   let startX = 0;
   let startY = 0;
+  let pinchStartDist = 0;
+  let pinchStartZoom = 1;
+  let lastTapTime = 0;
+  let tapMoved = false;
+
+  const getDist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
   stage.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -378,26 +385,82 @@ function renderImageViewer(url, alt) {
   }, { passive: false });
 
   stage.addEventListener('pointerdown', (e) => {
-    dragging = true;
-    startX = e.clientX - pState.imgPanX;
-    startY = e.clientY - pState.imgPanY;
-    stage.classList.add('grabbing');
-    stage.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { stage.setPointerCapture(e.pointerId); } catch (_) {}
+
+    if (pointers.size === 1) {
+      dragging = true;
+      tapMoved = false;
+      startX = e.clientX - pState.imgPanX;
+      startY = e.clientY - pState.imgPanY;
+      stage.classList.add('grabbing');
+    } else if (pointers.size === 2) {
+      dragging = false;
+      tapMoved = true;
+      stage.classList.remove('grabbing');
+      const [p1, p2] = Array.from(pointers.values());
+      pinchStartDist = Math.max(10, getDist(p1, p2));
+      pinchStartZoom = pState.imgZoom;
+    }
   });
 
   stage.addEventListener('pointermove', (e) => {
-    if (!dragging) return;
-    pState.imgPanX = e.clientX - startX;
-    pState.imgPanY = e.clientY - startY;
-    applyImageTransform();
+    if (!pointers.has(e.pointerId)) return;
+    const prev = pointers.get(e.pointerId);
+    if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) > 4) {
+      tapMoved = true;
+    }
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointers.size === 2) {
+      const [p1, p2] = Array.from(pointers.values());
+      const dist = getDist(p1, p2);
+      pState.imgZoom = Math.min(4, Math.max(0.5, Number((pinchStartZoom * (dist / pinchStartDist)).toFixed(2))));
+      if (pState.imgZoom <= 1) {
+        pState.imgPanX = 0;
+        pState.imgPanY = 0;
+      }
+      applyImageTransform();
+    } else if (pointers.size === 1 && dragging) {
+      pState.imgPanX = e.clientX - startX;
+      pState.imgPanY = e.clientY - startY;
+      applyImageTransform();
+    }
   });
 
-  const endDrag = () => {
-    dragging = false;
-    stage.classList.remove('grabbing');
+  const endPointer = (e) => {
+    const isTouchTap = e.type === 'pointerup' && pointers.size === 1 && !tapMoved && e.pointerType === 'touch';
+    pointers.delete(e.pointerId);
+
+    if (pointers.size === 1) {
+      const [rem] = Array.from(pointers.values());
+      dragging = true;
+      startX = rem.x - pState.imgPanX;
+      startY = rem.y - pState.imgPanY;
+      stage.classList.add('grabbing');
+    } else {
+      dragging = false;
+      stage.classList.remove('grabbing');
+    }
+
+    if (isTouchTap) {
+      const now = Date.now();
+      if (now - lastTapTime < 280) {
+        lastTapTime = 0;
+        if (pState.imgZoom === 1 && pState.imgRotate === 0) {
+          pState.imgZoom = 2;
+          applyImageTransform();
+        } else {
+          resetImageTransform();
+        }
+      } else {
+        lastTapTime = now;
+      }
+    }
   };
-  stage.addEventListener('pointerup', endDrag);
-  stage.addEventListener('pointercancel', endDrag);
+
+  stage.addEventListener('pointerup', endPointer);
+  stage.addEventListener('pointercancel', endPointer);
   stage.addEventListener('dblclick', () => {
     if (pState.imgZoom === 1 && pState.imgRotate === 0) {
       pState.imgZoom = 2;
@@ -994,6 +1057,11 @@ export async function closePreview(force = false) {
     try { pState.pdfRenderTask.cancel(); } catch (_) {}
     pState.pdfRenderTask = null;
   }
+  const contentEl = modal.querySelector('.preview-content');
+  if (contentEl) {
+    contentEl.style.transform = '';
+    contentEl.style.transition = '';
+  }
   modal.classList.add('hidden');
   const body = $('preview-body');
   body.querySelectorAll('video, audio').forEach((el) => {
@@ -1039,6 +1107,57 @@ export function initPreview(callbacks) {
 
   $('preview-close').addEventListener('click', () => closePreview(false));
   $('preview-modal').querySelector('[data-close-preview]').addEventListener('click', () => closePreview(false));
+
+  const previewModal = $('preview-modal');
+  const previewContent = previewModal.querySelector('.preview-content');
+  const dragTargets = [
+    previewModal.querySelector('.modal-drag-handle'),
+    previewModal.querySelector('.preview-title-wrap'),
+  ].filter(Boolean);
+
+  let sheetStartY = 0;
+  let sheetDeltaY = 0;
+  let sheetSwiping = false;
+
+  dragTargets.forEach((el) => {
+    el.addEventListener('touchstart', (e) => {
+      if (window.innerWidth > 720 || e.touches.length !== 1) return;
+      sheetStartY = e.touches[0].clientY;
+      sheetDeltaY = 0;
+      sheetSwiping = true;
+      previewContent.style.transition = 'none';
+    }, { passive: true });
+
+    el.addEventListener('touchmove', (e) => {
+      if (!sheetSwiping || e.touches.length !== 1) return;
+      const dy = e.touches[0].clientY - sheetStartY;
+      if (dy > 0) {
+        sheetDeltaY = dy;
+        previewContent.style.transform = `translateY(${dy}px)`;
+      } else {
+        sheetDeltaY = 0;
+        previewContent.style.transform = '';
+      }
+    }, { passive: true });
+
+    const endSwipe = () => {
+      if (!sheetSwiping) return;
+      sheetSwiping = false;
+      if (sheetDeltaY > 90) {
+        previewContent.style.transition = '';
+        previewContent.style.transform = '';
+        closePreview(false);
+      } else {
+        previewContent.style.transition = 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)';
+        previewContent.style.transform = '';
+        setTimeout(() => { previewContent.style.transition = ''; }, 260);
+      }
+      sheetDeltaY = 0;
+    };
+
+    el.addEventListener('touchend', endSwipe, { passive: true });
+    el.addEventListener('touchcancel', endSwipe, { passive: true });
+  });
   $('preview-prev').addEventListener('click', () => navigatePreview(-1));
   $('preview-next').addEventListener('click', () => navigatePreview(1));
   $('preview-edit').addEventListener('click', () => { playSound('pop'); enterEditMode(); });

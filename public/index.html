@@ -433,10 +433,10 @@
         <button type="button" id="preview-copy" class="btn-icon-ghost hidden cursor-magnetic" aria-label="Copy content" title="copy">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         </button>
-        <button type="button" id="preview-close" class="btn-icon-ghost cursor-magnetic" aria-label="Close">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M18 6 6 18M6 6l12 12"/></svg>
-        </button>
       </div>
+      <button type="button" id="preview-close" class="btn-icon-ghost cursor-magnetic" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
     </header>
     <div id="preview-truncated-bar" class="preview-notice hidden">
       <span id="preview-truncated-text">showing partial preview</span>
@@ -773,6 +773,24 @@
       <button type="button" class="btn-ghost cursor-magnetic" id="conflict-keep">keep both</button>
       <button type="button" class="btn-accent cursor-magnetic" id="conflict-replace">replace</button>
     </div>
+  </div>
+</div>
+
+<div id="file-sheet-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="file-sheet-title">
+  <div class="modal-backdrop" data-close-sheet></div>
+  <div class="sheet-content">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <div id="file-sheet-icon" class="file-icon-wrap"></div>
+      <div class="sheet-meta">
+        <div id="file-sheet-title" class="sheet-title"></div>
+        <div id="file-sheet-sub" class="sheet-sub"></div>
+      </div>
+      <button type="button" id="file-sheet-close" class="btn-icon-ghost" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div id="file-sheet-actions" class="sheet-actions"></div>
   </div>
 </div>
 
