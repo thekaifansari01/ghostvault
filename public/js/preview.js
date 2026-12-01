@@ -1,7 +1,7 @@
 import {
   $, state, api, ICON_COPY, ICON_CHECK,
   escapeHtml, escapeRegex, formatSize, displayName, baseDisplayName,
-  getFileExtension, isEncryptedKey, isPinned,
+  getFileExtension, isEncryptedKey, isPinned, debounce,
   playSound, showToast, showConfirm, trapFocus, copyTextToClipboard, loadScript,
 } from './api.js';
 import { encryptBuffer, decryptWithSession, guessMimeFromName } from './crypto.js';
@@ -71,6 +71,14 @@ function revokeAllBlobUrls() {
     try { URL.revokeObjectURL(url); } catch (_) {}
   }
   pState.blobUrls = [];
+}
+
+function destroyPdfDoc() {
+  destroyPdfDoc();
+  if (pState.pdfDoc) {
+    try { pState.pdfDoc.destroy(); } catch (_) {}
+    pState.pdfDoc = null;
+  }
 }
 
 function extToPrismLang(ext) {
@@ -480,10 +488,7 @@ async function renderPdfPage(pageNum) {
   $('pdf-prev').disabled = target <= 1;
   $('pdf-next').disabled = target >= total;
 
-  if (pState.pdfRenderTask) {
-    try { pState.pdfRenderTask.cancel(); } catch (_) {}
-    pState.pdfRenderTask = null;
-  }
+  destroyPdfDoc();
 
   const page = await pState.pdfDoc.getPage(target);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -541,9 +546,14 @@ async function renderPdfView(url, reqId) {
   if (!window.pdfjsLib) throw new Error('PDF viewer unavailable');
   window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_CDN;
 
+  destroyPdfDoc();
   const loadingTask = window.pdfjsLib.getDocument(url);
-  pState.pdfDoc = await loadingTask.promise;
-  if (reqId !== pState.requestId) return;
+  const loadedDoc = await loadingTask.promise;
+  if (reqId !== pState.requestId) {
+    try { loadedDoc.destroy(); } catch (_) {}
+    return;
+  }
+  pState.pdfDoc = loadedDoc;
   pState.pdfPage = 1;
   pState.pdfScale = window.innerWidth <= 720 ? 1.0 : 1.3;
   await renderPdfPage(1);
@@ -822,6 +832,7 @@ async function saveEditedFile() {
     });
     if (!putRes.ok) throw new Error(`Save failed (${putRes.status})`);
 
+    state.thumbCache.delete(pState.key);
     pState.rawText = updatedText;
     pState.dirty = false;
     if (pState.isEncrypted && pState.decryptedFilename) {
@@ -877,10 +888,7 @@ export async function previewFile(key) {
   if (pState.controller) {
     try { pState.controller.abort(); } catch (_) {}
   }
-  if (pState.pdfRenderTask) {
-    try { pState.pdfRenderTask.cancel(); } catch (_) {}
-    pState.pdfRenderTask = null;
-  }
+  destroyPdfDoc();
   revokeAllBlobUrls();
 
   const controller = new AbortController();
@@ -1053,10 +1061,7 @@ export async function closePreview(force = false) {
     try { pState.controller.abort(); } catch (_) {}
     pState.controller = null;
   }
-  if (pState.pdfRenderTask) {
-    try { pState.pdfRenderTask.cancel(); } catch (_) {}
-    pState.pdfRenderTask = null;
-  }
+  destroyPdfDoc();
   const contentEl = modal.querySelector('.preview-content');
   if (contentEl) {
     contentEl.style.transform = '';
@@ -1179,6 +1184,9 @@ export function initPreview(callbacks) {
 
   $('preview-mode-btn').addEventListener('click', async () => {
     pState.mode = pState.mode === 'rich' ? 'raw' : 'rich';
+    if (pState.mode === 'rich' && ['csv', 'tsv', 'svg', 'html', 'htm'].includes(pState.ext)) {
+      closePreviewFind(false);
+    }
     playSound('pop');
     await renderTextView();
   });
@@ -1202,9 +1210,13 @@ export function initPreview(callbacks) {
     closePreviewFind(true);
   });
 
+  const debouncedPreviewFind = debounce(() => {
+    renderTextView().catch(() => {});
+  }, 140);
+
   $('preview-find-input').addEventListener('input', (e) => {
     pState.findQuery = e.target.value;
-    renderTextView().catch(() => {});
+    debouncedPreviewFind();
   });
 
   $('preview-find-input').addEventListener('keydown', (e) => {
@@ -1290,7 +1302,7 @@ export function initPreview(callbacks) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
       showToast(`downloading ${pState.decryptedFilename}`, 'success');
       return;
     }

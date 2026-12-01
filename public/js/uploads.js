@@ -9,11 +9,14 @@ import {
 } from './crypto.js';
 
 const MAX_CONCURRENT_UPLOADS = 3;
-const PRESIGN_BATCH_SIZE = 40;
+const LAZY_PRESIGN_BATCH = 10;
+const PRESIGN_SAFE_TTL_MS = 240000;
 const JSZIP_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
 
 let onFilesChangedCallback = null;
 let debouncedRefresh = null;
+let signingBatch = false;
+let transferEpoch = 0;
 
 function fireConfetti() {
   if (!window.confetti) return;
@@ -165,12 +168,122 @@ function scheduleDockAutoHide() {
   }
 }
 
+async function signNextBatch() {
+  if (signingBatch) return;
+  const epoch = transferEpoch;
+  signingBatch = true;
+
+  try {
+    const unsignedReplace = state.uploadQueue
+      .filter((t) => t.kind === 'upload' && t.status === 'queued' && !t.presign && t.replaceKey)
+      .slice(0, MAX_CONCURRENT_UPLOADS);
+
+    if (unsignedReplace.length) {
+      for (const task of unsignedReplace) {
+        if (epoch !== transferEpoch || task.status !== 'queued') continue;
+        try {
+          await api('/file/snapshot', {
+            method: 'POST',
+            body: JSON.stringify({ key: task.replaceKey }),
+          }).catch(() => {});
+          if (epoch !== transferEpoch || task.status !== 'queued') continue;
+          const presign = await api('/overwrite-url', {
+            method: 'POST',
+            body: JSON.stringify({
+              key: task.replaceKey,
+              size: task.file.size,
+              content_type: task.file.type || 'application/octet-stream',
+            }),
+          });
+          if (epoch === transferEpoch && task.status === 'queued') {
+            task.presign = presign;
+            task.presignExpiresAt = Date.now() + PRESIGN_SAFE_TTL_MS;
+          }
+        } catch (err) {
+          if (err.message === 'Unauthorized') return;
+          if (epoch === transferEpoch && task.status === 'queued') {
+            task.status = 'error';
+            renderTaskItem(task);
+            showToast(err.message || 'Replace setup failed', 'error');
+            playSound('delete');
+          }
+        }
+      }
+      return;
+    }
+
+    const unsignedNew = state.uploadQueue
+      .filter((t) => t.kind === 'upload' && t.status === 'queued' && !t.presign && !t.replaceKey)
+      .slice(0, LAZY_PRESIGN_BATCH);
+
+    if (!unsignedNew.length) return;
+
+    try {
+      const res = await api('/upload-urls-batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          items: unsignedNew.map((t) => ({
+            filename: t.file.name,
+            size: t.file.size,
+            content_type: t.file.type || 'application/octet-stream',
+            folder: t.folder,
+          })),
+        }),
+      });
+      if (epoch !== transferEpoch) return;
+      const signed = Array.isArray(res.items) ? res.items : [];
+      const exp = Date.now() + PRESIGN_SAFE_TTL_MS;
+      unsignedNew.forEach((task, idx) => {
+        if (task.status !== 'queued') return;
+        if (signed[idx]) {
+          task.presign = signed[idx];
+          task.presignExpiresAt = exp;
+        } else {
+          task.status = 'error';
+          renderTaskItem(task);
+        }
+      });
+    } catch (err) {
+      if (err.message === 'Unauthorized') return;
+      if (epoch === transferEpoch) {
+        unsignedNew.forEach((task) => {
+          if (task.status === 'queued') {
+            task.status = 'error';
+            renderTaskItem(task);
+          }
+        });
+        showToast(err.message || 'Upload setup failed', 'error');
+        playSound('delete');
+      }
+    }
+  } finally {
+    if (epoch === transferEpoch) {
+      signingBatch = false;
+      pumpQueue();
+    }
+  }
+}
+
 function pumpQueue() {
+  const now = Date.now();
+  for (const t of state.uploadQueue) {
+    if (t.kind === 'upload' && t.status === 'queued' && t.presign && t.presignExpiresAt <= now) {
+      t.presign = null;
+      t.presignExpiresAt = 0;
+    }
+  }
+
   while (state.activeUploads < MAX_CONCURRENT_UPLOADS) {
     const next = state.uploadQueue.find((t) => t.kind === 'upload' && t.status === 'queued' && t.presign);
     if (!next) break;
     startPresignedUpload(next);
   }
+
+  if (state.activeUploads < MAX_CONCURRENT_UPLOADS && !signingBatch) {
+    const needsSign = state.uploadQueue.some((t) => t.kind === 'upload' && t.status === 'queued' && !t.presign);
+    if (needsSign) signNextBatch();
+  }
+
   updateDockHeader();
   scheduleDockAutoHide();
 }
@@ -215,6 +328,7 @@ function startPresignedUpload(task) {
   xhr.onload = () => {
     task.xhr = null;
     if (xhr.status >= 200 && xhr.status < 300) {
+      if (task.replaceKey) state.thumbCache.delete(task.replaceKey);
       task.status = 'done';
       task.progress = 100;
       task.speedText = '';
@@ -335,6 +449,25 @@ function findExistingConflict(folder, filename) {
   }) || null;
 }
 
+function disambiguateName(name, folder, usedBatchKeys) {
+  const keyFor = (candidate) => `${folder}::${candidate.toLowerCase()}`;
+  if (!usedBatchKeys.has(keyFor(name))) {
+    usedBatchKeys.add(keyFor(name));
+    return name;
+  }
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let n = 2;
+  let nextName = `${stem}_${n}${ext}`;
+  while (usedBatchKeys.has(keyFor(nextName))) {
+    n++;
+    nextName = `${stem}_${n}${ext}`;
+  }
+  usedBatchKeys.add(keyFor(nextName));
+  return nextName;
+}
+
 export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 'flat', encrypt = false } = {}) {
   if (!navigator.onLine) {
     showToast("you're offline — can't upload now", 'error');
@@ -363,13 +496,24 @@ export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 
   const valid = entries.filter((e) => e.file.size > 0 && e.file.size <= maxAllowed);
   if (!valid.length) return;
 
+  const usedBatchKeys = new Set();
   const plan = valid.map((item) => {
     const folder = resolveTargetFolder(item.relativePath, targetFolder, mode);
-    const finalName = encrypt && !item.file.name.toLowerCase().endsWith('.gvenc')
-      ? `${item.file.name}.gvenc`
-      : item.file.name;
+    let sourceFile = item.file;
+    if (mode === 'flat') {
+      const uniqueName = disambiguateName(sourceFile.name, folder, usedBatchKeys);
+      if (uniqueName !== sourceFile.name) {
+        sourceFile = new File([sourceFile], uniqueName, {
+          type: sourceFile.type,
+          lastModified: sourceFile.lastModified,
+        });
+      }
+    }
+    const finalName = encrypt && !sourceFile.name.toLowerCase().endsWith('.gvenc')
+      ? `${sourceFile.name}.gvenc`
+      : sourceFile.name;
     const conflict = findExistingConflict(folder, finalName);
-    return { item, folder, finalName, conflict, replaceKey: null };
+    return { item: { ...item, file: sourceFile }, folder, finalName, conflict, replaceKey: null };
   });
 
   const conflictCount = plan.filter((p) => p.conflict).length;
@@ -409,9 +553,7 @@ export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 
     state.dockHideTimer = null;
   }
 
-  const newTasks = [];
-  const replaceTasks = [];
-
+  let queuedAny = false;
   for (const entry of resolvedPlan) {
     let fileObj = entry.item.file;
     if (passphrase) {
@@ -434,86 +576,20 @@ export async function enqueueUploadEntries(entries, { targetFolder = '', mode = 
       progress: 0,
       speedText: '',
       presign: null,
+      presignExpiresAt: 0,
       xhr: null,
       abortController: null,
     };
     state.uploadQueue.push(task);
     renderTaskItem(task);
-    if (entry.replaceKey) replaceTasks.push(task);
-    else newTasks.push(task);
+    queuedAny = true;
   }
 
   passphrase = null;
-  if (!newTasks.length && !replaceTasks.length) return;
+  if (!queuedAny) return;
 
   $('upload-queue').classList.remove('hidden');
-  updateDockHeader();
-
-  for (const task of replaceTasks) {
-    if (task.status === 'cancelled') continue;
-    try {
-      await api('/file/snapshot', {
-        method: 'POST',
-        body: JSON.stringify({ key: task.replaceKey }),
-      }).catch(() => {});
-      const presign = await api('/overwrite-url', {
-        method: 'POST',
-        body: JSON.stringify({
-          key: task.replaceKey,
-          size: task.file.size,
-          content_type: task.file.type || 'application/octet-stream',
-        }),
-      });
-      task.presign = presign;
-      pumpQueue();
-    } catch (err) {
-      if (err.message === 'Unauthorized') return;
-      task.status = 'error';
-      renderTaskItem(task);
-      showToast(err.message || 'Replace setup failed', 'error');
-      playSound('delete');
-    }
-  }
-
-  for (let i = 0; i < newTasks.length; i += PRESIGN_BATCH_SIZE) {
-    const chunk = newTasks.slice(i, i + PRESIGN_BATCH_SIZE).filter((t) => t.status !== 'cancelled');
-    if (!chunk.length) continue;
-
-    try {
-      const res = await api('/upload-urls-batch', {
-        method: 'POST',
-        body: JSON.stringify({
-          items: chunk.map((t) => ({
-            filename: t.file.name,
-            size: t.file.size,
-            content_type: t.file.type || 'application/octet-stream',
-            folder: t.folder,
-          })),
-        }),
-      });
-      const signed = Array.isArray(res.items) ? res.items : [];
-      chunk.forEach((task, idx) => {
-        if (task.status === 'cancelled') return;
-        if (signed[idx]) {
-          task.presign = signed[idx];
-        } else {
-          task.status = 'error';
-          renderTaskItem(task);
-        }
-      });
-      pumpQueue();
-    } catch (err) {
-      if (err.message === 'Unauthorized') return;
-      chunk.forEach((task) => {
-        if (task.status !== 'cancelled') {
-          task.status = 'error';
-          renderTaskItem(task);
-        }
-      });
-      showToast(err.message || 'Upload setup failed', 'error');
-      playSound('delete');
-    }
-  }
+  pumpQueue();
 }
 
 export async function downloadEncryptedSmart(key, { raw = false } = {}) {
@@ -591,7 +667,7 @@ export async function downloadEncryptedSmart(key, { raw = false } = {}) {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
 
     task.status = 'done';
     task.progress = 100;
@@ -626,6 +702,10 @@ export async function toggleFileEncryption(key) {
   const origName = displayName(key);
   const realName = baseDisplayName(key);
   const { folder } = splitKeyPath(key);
+
+  const oldPinned = Array.isArray(state.meta?.pinned) && state.meta.pinned.includes(key);
+  const oldTags = Array.isArray(state.meta?.tags?.[key]) ? state.meta.tags[key].slice() : [];
+  const oldNote = state.meta?.notes?.[key] || '';
 
   if (!encrypted && fileRecord && Number(fileRecord.size) > MAX_ENCRYPT_SIZE - 128) {
     showToast('files over 100 MB cannot be encrypted in browser', 'warning', 4200);
@@ -716,7 +796,32 @@ export async function toggleFileEncryption(key) {
     });
     if (!putRes.ok) throw new Error(`Upload failed (${putRes.status})`);
 
-    task.progress = 92;
+    task.progress = 88;
+    task.statusText = 'syncing';
+    renderTaskItem(task);
+
+    if (presign.key) {
+      if (oldPinned) {
+        await api('/meta/pin', {
+          method: 'POST',
+          body: JSON.stringify({ key: presign.key, pinned: true }),
+        }).catch(() => {});
+      }
+      if (oldTags.length) {
+        await api('/meta/tags', {
+          method: 'POST',
+          body: JSON.stringify({ key: presign.key, tags: oldTags }),
+        }).catch(() => {});
+      }
+      if (oldNote) {
+        await api('/meta/note', {
+          method: 'POST',
+          body: JSON.stringify({ key: presign.key, note: oldNote }),
+        }).catch(() => {});
+      }
+    }
+
+    task.progress = 94;
     task.statusText = 'cleaning';
     renderTaskItem(task);
 
@@ -727,6 +832,7 @@ export async function toggleFileEncryption(key) {
         body: JSON.stringify({ trash_keys: [delRes.trash_key], empty_all: false }),
       }).catch(() => {});
     }
+    state.thumbCache.delete(key);
 
     task.status = 'done';
     task.progress = 100;
@@ -881,7 +987,7 @@ export async function downloadAsZip(fileObjects, zipName, stripPrefix = '') {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
 
     task.status = 'done';
     task.progress = 100;
@@ -906,6 +1012,8 @@ export async function downloadAsZip(fileObjects, zipName, stripPrefix = '') {
 }
 
 export function abortAllTransfers() {
+  transferEpoch++;
+  signingBatch = false;
   if (state.dockHideTimer) {
     clearTimeout(state.dockHideTimer);
     state.dockHideTimer = null;

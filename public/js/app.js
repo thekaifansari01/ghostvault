@@ -1710,6 +1710,7 @@ async function loadInfoVersions(key) {
             method: 'POST',
             body: JSON.stringify({ key: infoKey, version_key: vkey }),
           });
+          state.thumbCache.delete(infoKey);
           showToast('snapshot restored', 'success');
           playSound('success');
           await loadFiles(false);
@@ -1762,7 +1763,7 @@ function openInfoModal(key) {
   $('info-hash-value').textContent = 'not computed';
   $('info-hash-btn').disabled = false;
   $('info-hash-btn').textContent = 'compute';
-  $('info-hash-btn').onclick = null;
+  delete $('info-hash-btn').dataset.hash;
   $('info-tag-input').value = '';
   renderInfoModalContent();
   loadInfoVersions(key);
@@ -2264,12 +2265,18 @@ $('info-raw-dl-btn').addEventListener('click', () => {
 
 $('info-hash-btn').addEventListener('click', async () => {
   if (!infoKey) return;
+  const btn = $('info-hash-btn');
+  if (btn.dataset.hash) {
+    await copyTextToClipboard(btn.dataset.hash).catch(() => {});
+    showToast('SHA-256 copied', 'success');
+    playSound('pop');
+    return;
+  }
   const file = state.files.find((f) => f.key === infoKey);
   if (file && Number(file.size) > 150 * 1024 * 1024) {
     showToast('file too large for in-browser SHA-256 (>150 MB)', 'warning');
     return;
   }
-  const btn = $('info-hash-btn');
   const valEl = $('info-hash-value');
   btn.disabled = true;
   btn.textContent = '…';
@@ -2283,15 +2290,12 @@ $('info-hash-btn').addEventListener('click', async () => {
     const hex = await computeSha256Hex(buf);
     if (infoKey !== reqKey) return;
     valEl.textContent = hex;
+    btn.dataset.hash = hex;
     btn.textContent = 'copy';
     btn.disabled = false;
-    btn.onclick = async () => {
-      await copyTextToClipboard(hex).catch(() => {});
-      showToast('SHA-256 copied', 'success');
-      playSound('pop');
-    };
   } catch (err) {
     if (infoKey === reqKey) {
+      delete btn.dataset.hash;
       valEl.textContent = err.message || 'failed';
       btn.textContent = 'retry';
       btn.disabled = false;
@@ -2839,7 +2843,8 @@ bulkDelete.addEventListener('click', async () => {
       body: JSON.stringify({ keys }),
     });
     keys.forEach((k) => state.selectedKeys.delete(k));
-    if (getCurrentPreviewKey() && keys.includes(getCurrentPreviewKey())) closePreview();
+    if (getCurrentPreviewKey() && keys.includes(getCurrentPreviewKey())) closePreview(true);
+    if (infoKey && keys.includes(infoKey)) closeInfoModal();
     showToast(`${keys.length} ${keys.length === 1 ? 'file' : 'files'} moved to trash`, 'success');
     playSound('success');
     await loadFiles(false);
@@ -2903,6 +2908,10 @@ document.addEventListener('dragover', (e) => {
 
 document.addEventListener('dragleave', (e) => {
   if (!hasOsFiles(e) || appView.classList.contains('hidden')) return;
+  if (e.relatedTarget === null) {
+    hideGlobalDropOverlay();
+    return;
+  }
   globalDragDepth = Math.max(0, globalDragDepth - 1);
   if (globalDragDepth === 0) hideGlobalDropOverlay();
 });

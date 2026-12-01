@@ -81,6 +81,8 @@ MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
 PARTIAL_TEXT_BYTES = 512 * 1024
 SNIFF_BYTES = 8192
 PRESIGN_EXPIRY_SECONDS = 300
+SHARE_PRESIGN_EXPIRY_SECONDS = 300
+SHARE_MAX_PASSWORD_ATTEMPTS = 10
 MAX_BATCH_UPLOAD = 50
 MAX_BATCH_DOWNLOAD = 100
 MAX_BATCH_MUTATE = 100
@@ -105,6 +107,15 @@ OTP_MAX_ATTEMPTS = 5
 UUID_PREFIX_RE = re.compile(r"^[0-9a-f]{8}_(.+)$")
 SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
 TAG_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+LINK_PREVIEW_BOT_RE = re.compile(
+    r"(whatsapp|telegrambot|discordbot|twitterbot|facebookexternalhit|facebot|slackbot|linkedinbot|skypeuripreview|applebot|bingpreview|googlebot)",
+    re.IGNORECASE,
+)
+
+NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+}
 
 BLOCKED_EXTENSIONS = {
     "exe", "bat", "cmd", "com", "msi", "dll", "scr", "vbs", "vbe",
@@ -130,7 +141,7 @@ MEDIA_AUDIO_EXTENSIONS = {"mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"}
 OFFICE_PREVIEW_EXTENSIONS = {"docx", "xlsx", "xls"}
 ARCHIVE_PREVIEW_EXTENSIONS = {"zip"}
 
-SW_SCRIPT = """const SHELL_CACHE = 'gv-shell-v2';
+SW_SCRIPT = """const SHELL_CACHE = 'gv-shell-v3';
 const SHARE_CACHE = 'gv-share-v1';
 const SHELL_ASSETS = ['/', '/style.css', '/assets/favicon.png'];
 
@@ -199,7 +210,7 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match('/'))),
+      .catch(() => caches.match(req).then((cached) => cached || (req.mode === 'navigate' ? caches.match('/') : Response.error()))),
   );
 });
 """
@@ -565,8 +576,12 @@ def is_protected_key(key: str) -> bool:
     return leaf == FOLDER_MARKER
 
 
+def is_valid_active_key(key: str) -> bool:
+    return bool(key) and not is_protected_key(key) and ".." not in key.split("/") and "\x00" not in key
+
+
 def ensure_active_file_key(key: str):
-    if is_protected_key(key) or ".." in key.split("/") or "\x00" in key:
+    if not is_valid_active_key(key):
         raise HTTPException(status_code=404, detail="File not found")
 
 
@@ -792,6 +807,38 @@ def delete_versions_for_keys(orig_keys: List[str]):
             pass
 
 
+def move_versions_for_keys(key_map: Dict[str, str]):
+    if not key_map:
+        return
+    tasks: List[Tuple[str, str, dict]] = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for old_key, new_key in key_map.items():
+        if not old_key or not new_key or old_key == new_key:
+            continue
+        if old_key.endswith(f"/{FOLDER_MARKER}") or new_key.endswith(f"/{FOLDER_MARKER}"):
+            continue
+        old_prefix = f"{VERSIONS_PREFIX}{old_key}/"
+        new_prefix = f"{VERSIONS_PREFIX}{new_key}/"
+        try:
+            for page in paginator.paginate(Bucket=B2_BUCKET_NAME, Prefix=old_prefix):
+                for obj in page.get("Contents", []):
+                    src_vk = obj["Key"]
+                    suffix = src_vk[len(old_prefix) :]
+                    if not suffix:
+                        continue
+                    tasks.append((src_vk, f"{new_prefix}{suffix}", {}))
+        except (ClientError, BotoCoreError):
+            continue
+    if not tasks:
+        return
+    succeeded, _ = parallel_copy_objects(tasks)
+    if succeeded:
+        try:
+            delete_keys_in_chunks([src_k for src_k, _ in succeeded])
+        except (ClientError, BotoCoreError):
+            pass
+
+
 def parse_trash_key(trash_key: str):
     if not trash_key or not trash_key.startswith(TRASH_PREFIX):
         return None
@@ -825,6 +872,8 @@ def render_share_page(
     button_label: str = "download file",
     error_text: str = "",
     badge_text: str = "",
+    download_url: Optional[str] = None,
+    auto_download: bool = False,
 ) -> str:
     safe_title = html.escape(title)
     safe_heading = html.escape(heading)
@@ -833,22 +882,33 @@ def render_share_page(
     safe_badge = html.escape(badge_text)
     badge_html = f'<div class="badge">{safe_badge}</div>' if safe_badge else ""
     error_html = f'<div class="err">{safe_error}</div>' if safe_error else ""
-    form_html = ""
-    if form_action:
+    refresh_html = ""
+    action_html = ""
+
+    if download_url:
+        safe_url = html.escape(download_url, quote=True)
+        if auto_download:
+            refresh_html = f'<meta http-equiv="refresh" content="0; url={safe_url}">'
+        action_html = (
+            f'<a class="btn-link" href="{safe_url}" rel="noopener">{html.escape(button_label)}</a>'
+        )
+    elif form_action:
         pw_html = (
             '<input type="password" name="password" placeholder="enter link password" required autofocus autocomplete="off">'
             if require_password
             else ""
         )
-        form_html = (
-            f'<form method="POST" action="{html.escape(form_action)}">'
+        action_html = (
+            f'<form method="POST" action="{html.escape(form_action, quote=True)}">'
             f"{pw_html}"
             f'<button type="submit">{html.escape(button_label)}</button>'
             "</form>"
         )
+
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"{refresh_html}"
         f"<title>{safe_title} · GhostVault</title>"
         "<style>"
         "*{box-sizing:border-box;margin:0;padding:0}"
@@ -861,12 +921,12 @@ def render_share_page(
         "form{display:flex;flex-direction:column;gap:12px}"
         "input{width:100%;padding:14px 15px;background:rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.12);border-radius:10px;color:#f5f5fa;font-size:15px;outline:none}"
         "input:focus{border-color:#a855f7;box-shadow:0 0 0 3px rgba(168,85,247,.18)}"
-        "button{width:100%;padding:14px 18px;border:none;border-radius:10px;background:linear-gradient(135deg,#a855f7,#ec4899 50%,#22d3ee);color:#fff;font-size:14.5px;font-weight:600;cursor:pointer}"
-        "button:hover{opacity:.93}"
+        "button,.btn-link{display:block;width:100%;padding:14px 18px;border:none;border-radius:10px;background:linear-gradient(135deg,#a855f7,#ec4899 50%,#22d3ee);color:#fff;font-size:14.5px;font-weight:600;cursor:pointer;text-decoration:none;text-align:center}"
+        "button:hover,.btn-link:hover{opacity:.93}"
         ".err{margin-top:12px;color:#ff4d6d;font-size:13px}"
         "</style></head><body><div class='card'>"
         "<div class='brand'>ghostvault · ghost link</div>"
-        f"{badge_html}<h1>{safe_heading}</h1><p>{safe_message}</p>{form_html}{error_html}"
+        f"{badge_html}<h1>{safe_heading}</h1><p>{safe_message}</p>{action_html}{error_html}"
         "</div></body></html>"
     )
 
@@ -1232,6 +1292,7 @@ def list_files(request: Request, user: str = Depends(verify_token)):
     folders = set()
     trash = []
     expired_trash_keys = []
+    expired_orig_keys = []
     total_size = 0
     trash_size = 0
     versions_size = 0
@@ -1260,6 +1321,7 @@ def list_files(request: Request, user: str = Depends(verify_token)):
                     deleted_at, original_key = parsed
                     if now - deleted_at >= TRASH_RETENTION_SECONDS:
                         expired_trash_keys.append(key)
+                        expired_orig_keys.append(original_key)
                         continue
                     is_folder_entry = original_key.endswith(f"/{FOLDER_MARKER}")
                     trash_size += size
@@ -1290,11 +1352,6 @@ def list_files(request: Request, user: str = Depends(verify_token)):
         raise HTTPException(status_code=503, detail="Failed to list files")
 
     if expired_trash_keys:
-        expired_orig_keys = []
-        for tk in expired_trash_keys:
-            parsed = parse_trash_key(tk)
-            if parsed:
-                expired_orig_keys.append(parsed[1])
         try:
             delete_keys_in_chunks(expired_trash_keys)
         except (ClientError, BotoCoreError):
@@ -1302,7 +1359,12 @@ def list_files(request: Request, user: str = Depends(verify_token)):
         delete_versions_for_keys(expired_orig_keys)
 
     meta = load_meta_state()
+    meta_dirty = False
+    if expired_orig_keys and clean_meta_permanently(meta, set(expired_orig_keys)):
+        meta_dirty = True
     if prune_expired_shares(meta, now):
+        meta_dirty = True
+    if meta_dirty:
         try:
             save_meta_state(meta)
         except HTTPException:
@@ -1354,7 +1416,7 @@ def create_upload_urls_batch(req: BatchUploadUrlRequest, request: Request, user:
 @app.post("/api/overwrite-url")
 def create_overwrite_url(req: OverwriteUrlRequest, request: Request, user: str = Depends(verify_token)):
     rate_limit("upload", user, max_requests=120, window_seconds=3600)
-    head_object_or_404(req.key)
+    head = head_object_or_404(req.key)
 
     if req.size <= 0:
         raise HTTPException(status_code=400, detail="Empty file not allowed.")
@@ -1372,7 +1434,8 @@ def create_overwrite_url(req: OverwriteUrlRequest, request: Request, user: str =
         if guessed and guessed != "application/octet-stream":
             content_type = guessed
         else:
-            content_type = (req.content_type or "").strip() or "application/octet-stream"
+            existing_ct = (head.get("ContentType") or "").strip()
+            content_type = (req.content_type or "").strip() or existing_ct or "application/octet-stream"
 
     try:
         url = s3.generate_presigned_url(
@@ -1567,7 +1630,7 @@ def download_file(key: str, request: Request, user: str = Depends(verify_token))
 def download_batch(req: BatchDownloadRequest, request: Request, user: str = Depends(verify_token)):
     rate_limit("download_batch", user, max_requests=180, window_seconds=3600)
 
-    keys = [k for k in dict.fromkeys(req.keys) if k and not is_protected_key(k)]
+    keys = [k for k in dict.fromkeys(req.keys) if is_valid_active_key(k)]
     if not keys:
         raise HTTPException(status_code=400, detail="No valid files requested")
     if len(keys) > MAX_BATCH_DOWNLOAD:
@@ -1818,8 +1881,9 @@ def rename_folder(req: FolderRenameRequest, request: Request, user: str = Depend
         succeeded, failed = parallel_copy_objects(tasks)
         if succeeded:
             delete_keys_in_chunks([old_k for old_k, _ in succeeded])
-            meta = load_meta_state()
             key_map = {old_k: new_k for old_k, new_k in succeeded if not old_k.endswith(f"/{FOLDER_MARKER}")}
+            move_versions_for_keys(key_map)
+            meta = load_meta_state()
             remap_meta_keys(meta, key_map)
             append_activity(meta, "folder_rename", f"{old_path} -> {new_path}")
             save_meta_state(meta)
@@ -1864,7 +1928,17 @@ def delete_folder(req: FolderPathRequest, request: Request, user: str = Depends(
                 file_keys.append(key)
 
         if file_keys:
-            tasks = [(k, f"{TRASH_PREFIX}{ts}/{k}", {}) for k in file_keys]
+            empty_leaf_markers = []
+            for mk in marker_keys:
+                mk_folder = mk[: -(len(FOLDER_MARKER) + 1)]
+                mk_prefix = f"{mk_folder}/"
+                has_files = any(fk.startswith(mk_prefix) for fk in file_keys)
+                has_child_marker = any(other != mk and other.startswith(mk_prefix) for other in marker_keys)
+                if not has_files and not has_child_marker:
+                    empty_leaf_markers.append(mk)
+
+            keys_to_trash = file_keys + empty_leaf_markers
+            tasks = [(k, f"{TRASH_PREFIX}{ts}/{k}", {}) for k in keys_to_trash]
             succeeded, failed = parallel_copy_objects(tasks)
             to_delete = [old_k for old_k, _ in succeeded]
             if failed == 0:
@@ -1872,27 +1946,33 @@ def delete_folder(req: FolderPathRequest, request: Request, user: str = Depends(
             if to_delete:
                 delete_keys_in_chunks(to_delete)
 
-            trashed_set = {old_k for old_k, _ in succeeded}
+            trashed_file_set = {old_k for old_k, _ in succeeded if not old_k.endswith(f"/{FOLDER_MARKER}")}
             meta = load_meta_state()
-            clean_meta_on_trash(meta, trashed_set)
-            append_activity(meta, "folder_trash", folder, f"{len(trashed_set)} files")
+            clean_meta_on_trash(meta, trashed_file_set)
+            append_activity(meta, "folder_trash", folder, f"{len(trashed_file_set)} files")
             save_meta_state(meta)
 
             if failed > 0:
                 raise HTTPException(status_code=503, detail="Some files failed to move to trash. Refresh and retry.")
 
-            return {"status": "trashed", "path": folder, "count": len(trashed_set), "empty_folder": False}
+            return {"status": "trashed", "path": folder, "count": len(trashed_file_set), "empty_folder": False}
 
-        top_marker = f"{folder}/{FOLDER_MARKER}"
-        source_marker = top_marker if top_marker in marker_keys else marker_keys[0]
-        trash_marker = f"{TRASH_PREFIX}{ts}/{top_marker}"
-        s3.copy_object(
-            Bucket=B2_BUCKET_NAME,
-            CopySource={"Bucket": B2_BUCKET_NAME, "Key": source_marker},
-            Key=trash_marker,
-            MetadataDirective="COPY",
-        )
-        delete_keys_in_chunks(marker_keys)
+        leaf_markers = []
+        for mk in marker_keys:
+            mk_folder = mk[: -(len(FOLDER_MARKER) + 1)]
+            mk_prefix = f"{mk_folder}/"
+            if not any(other != mk and other.startswith(mk_prefix) for other in marker_keys):
+                leaf_markers.append(mk)
+        if not leaf_markers:
+            leaf_markers = [marker_keys[0]]
+
+        tasks = [(mk, f"{TRASH_PREFIX}{ts}/{mk}", {}) for mk in leaf_markers]
+        succeeded, failed = parallel_copy_objects(tasks)
+        if failed == 0:
+            delete_keys_in_chunks(marker_keys)
+        elif succeeded:
+            delete_keys_in_chunks([old_k for old_k, _ in succeeded])
+            raise HTTPException(status_code=503, detail="Some folders failed to move to trash. Refresh and retry.")
 
         meta = load_meta_state()
         append_activity(meta, "folder_trash", folder, "empty folder")
@@ -1951,6 +2031,7 @@ def rename_file(req: RenameRequest, request: Request, user: str = Depends(verify
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Copied file but failed to remove old entry")
 
+    move_versions_for_keys({old_key: new_key})
     meta = load_meta_state()
     remap_meta_keys(meta, {old_key: new_key})
     append_activity(meta, "rename", f"{extract_display_name(old_key)} -> {safe_name}")
@@ -1964,7 +2045,7 @@ def move_files(req: MoveRequest, request: Request, user: str = Depends(verify_to
     rate_limit("rename", user, max_requests=60, window_seconds=3600)
 
     target = sanitize_folder_path(req.target_folder)
-    keys = [k for k in dict.fromkeys(req.keys) if k and not is_protected_key(k)]
+    keys = [k for k in dict.fromkeys(req.keys) if is_valid_active_key(k)]
     if not keys:
         raise HTTPException(status_code=400, detail="No files selected")
     if len(keys) > MAX_BATCH_MUTATE:
@@ -1994,8 +2075,10 @@ def move_files(req: MoveRequest, request: Request, user: str = Depends(verify_to
         succeeded, failed = parallel_copy_objects(tasks)
         if succeeded:
             delete_keys_in_chunks([old_k for old_k, _ in succeeded])
+            key_map = {old_k: new_k for old_k, new_k in succeeded}
+            move_versions_for_keys(key_map)
             meta = load_meta_state()
-            remap_meta_keys(meta, {old_k: new_k for old_k, new_k in succeeded})
+            remap_meta_keys(meta, key_map)
             append_activity(meta, "move", f"{len(succeeded)} file(s)", target or "root")
             save_meta_state(meta)
 
@@ -2041,7 +2124,7 @@ def delete_file(key: str, request: Request, user: str = Depends(verify_token)):
 def delete_bulk(req: BulkDeleteRequest, request: Request, user: str = Depends(verify_token)):
     rate_limit("delete", user, max_requests=60, window_seconds=3600)
 
-    keys = [k for k in dict.fromkeys(req.keys) if k and not is_protected_key(k)]
+    keys = [k for k in dict.fromkeys(req.keys) if is_valid_active_key(k)]
     if not keys:
         raise HTTPException(status_code=400, detail="No files selected")
     if len(keys) > MAX_BATCH_MUTATE:
@@ -2081,11 +2164,13 @@ def restore_trash(req: TrashRestoreRequest, request: Request, user: str = Depend
 
     try:
         tasks = []
+        tkey_to_orig: Dict[str, str] = {}
         for tkey in trash_keys:
             parsed = parse_trash_key(tkey)
             if not parsed:
                 continue
             _, orig_key = parsed
+            tkey_to_orig[tkey] = orig_key
             if orig_key.endswith(f"/{FOLDER_MARKER}"):
                 dest_key = orig_key
             else:
@@ -2100,7 +2185,16 @@ def restore_trash(req: TrashRestoreRequest, request: Request, user: str = Depend
         succeeded, failed = parallel_copy_objects(tasks)
         if succeeded:
             delete_keys_in_chunks([tk for tk, _ in succeeded])
+            remapped = {}
+            for tk, dest_k in succeeded:
+                orig_k = tkey_to_orig.get(tk, "")
+                if orig_k and dest_k != orig_k and not orig_k.endswith(f"/{FOLDER_MARKER}"):
+                    remapped[orig_k] = dest_k
+            if remapped:
+                move_versions_for_keys(remapped)
             meta = load_meta_state()
+            if remapped:
+                remap_meta_keys(meta, remapped)
             append_activity(meta, "restore", f"{len(succeeded)} item(s)")
             save_meta_state(meta)
 
@@ -2196,6 +2290,7 @@ def create_share_link(req: ShareRequest, request: Request, user: str = Depends(v
         "burn_after_read": bool(req.burn_after_read),
         "has_password": bool(raw_password),
         "pass_hash": pass_hash,
+        "failed_attempts": 0,
         "downloads": 0,
     }
     append_activity(meta, "share", disp_name, "burn" if req.burn_after_read else "")
@@ -2249,10 +2344,24 @@ def build_share_download_url(key: str, filename: str) -> str:
                 "Key": key,
                 "ResponseContentDisposition": disposition,
             },
-            ExpiresIn=60,
+            ExpiresIn=SHARE_PRESIGN_EXPIRY_SECONDS,
         )
     except (ClientError, BotoCoreError):
         raise HTTPException(status_code=503, detail="Failed to prepare download")
+
+
+@app.head("/s/{share_id}")
+def access_share_head(share_id: str, request: Request):
+    client_ip = get_client_ip(request)
+    rate_limit("public_share_get", client_ip, max_requests=40, window_seconds=300)
+    if not SHARE_ID_RE.fullmatch(share_id or ""):
+        return Response(status_code=404, headers=NO_STORE_HEADERS)
+    meta = load_meta_state()
+    item = meta["shares"].get(share_id)
+    now = int(time.time())
+    if not item or int(item.get("expires_at", 0)) <= now:
+        return Response(status_code=410, headers=NO_STORE_HEADERS)
+    return Response(status_code=200, headers=NO_STORE_HEADERS)
 
 
 @app.get("/s/{share_id}")
@@ -2264,6 +2373,7 @@ def access_share_get(share_id: str, request: Request):
         return HTMLResponse(
             render_share_page("Link Not Found", "link unavailable", "This Ghost Link is invalid or has already expired."),
             status_code=404,
+            headers=NO_STORE_HEADERS,
         )
 
     meta = load_meta_state()
@@ -2279,12 +2389,26 @@ def access_share_get(share_id: str, request: Request):
         return HTMLResponse(
             render_share_page("Link Expired", "ghost link expired", "This link has expired, was revoked, or has already been burned."),
             status_code=410,
+            headers=NO_STORE_HEADERS,
         )
 
     key = item.get("key", "")
     filename = item.get("filename") or extract_display_name(key)
     has_pw = bool(item.get("has_password"))
     burn = bool(item.get("burn_after_read"))
+
+    ua = request.headers.get("user-agent", "")
+    if LINK_PREVIEW_BOT_RE.search(ua):
+        return HTMLResponse(
+            render_share_page(
+                title=filename,
+                heading=filename,
+                message="Open this Ghost Link in your browser to download the file.",
+                badge_text="ghostvault · secure share",
+            ),
+            status_code=200,
+            headers=NO_STORE_HEADERS,
+        )
 
     if has_pw or burn:
         badge = "one-time link · burns after download" if burn else "password protected"
@@ -2304,6 +2428,7 @@ def access_share_get(share_id: str, request: Request):
                 badge_text=badge,
             ),
             status_code=200,
+            headers=NO_STORE_HEADERS,
         )
 
     if not object_exists(key):
@@ -2315,6 +2440,7 @@ def access_share_get(share_id: str, request: Request):
         return HTMLResponse(
             render_share_page("File Removed", "file no longer available", "The file behind this link was removed by the owner."),
             status_code=410,
+            headers=NO_STORE_HEADERS,
         )
 
     url = build_share_download_url(key, filename)
@@ -2323,7 +2449,7 @@ def access_share_get(share_id: str, request: Request):
         save_meta_state(meta)
     except HTTPException:
         pass
-    return RedirectResponse(url=url, status_code=302)
+    return RedirectResponse(url=url, status_code=302, headers=NO_STORE_HEADERS)
 
 
 @app.post("/s/{share_id}")
@@ -2335,6 +2461,7 @@ async def access_share_post(share_id: str, request: Request):
         return HTMLResponse(
             render_share_page("Link Not Found", "link unavailable", "This Ghost Link is invalid or has already expired."),
             status_code=404,
+            headers=NO_STORE_HEADERS,
         )
 
     raw_body = (await request.body()).decode("utf-8", errors="replace")
@@ -2354,6 +2481,7 @@ async def access_share_post(share_id: str, request: Request):
         return HTMLResponse(
             render_share_page("Link Expired", "ghost link expired", "This link has expired, was revoked, or has already been burned."),
             status_code=410,
+            headers=NO_STORE_HEADERS,
         )
 
     key = item.get("key", "")
@@ -2362,6 +2490,19 @@ async def access_share_post(share_id: str, request: Request):
     burn = bool(item.get("burn_after_read"))
 
     if has_pw:
+        failed_pw = int(item.get("failed_attempts", 0))
+        if failed_pw >= SHARE_MAX_PASSWORD_ATTEMPTS:
+            meta["shares"].pop(share_id, None)
+            try:
+                save_meta_state(meta)
+            except HTTPException:
+                pass
+            return HTMLResponse(
+                render_share_page("Link Locked", "ghost link locked", "This link was disabled after too many incorrect password attempts."),
+                status_code=410,
+                headers=NO_STORE_HEADERS,
+            )
+
         valid_pw = False
         pass_hash = item.get("pass_hash", "")
         if pass_hash and submitted_pw:
@@ -2370,6 +2511,24 @@ async def access_share_post(share_id: str, request: Request):
             except (VerifyMismatchError, VerificationError):
                 valid_pw = False
         if not valid_pw:
+            failed_pw += 1
+            if failed_pw >= SHARE_MAX_PASSWORD_ATTEMPTS:
+                meta["shares"].pop(share_id, None)
+                try:
+                    save_meta_state(meta)
+                except HTTPException:
+                    pass
+                return HTMLResponse(
+                    render_share_page("Link Locked", "ghost link locked", "This link was disabled after too many incorrect password attempts."),
+                    status_code=410,
+                    headers=NO_STORE_HEADERS,
+                )
+            item["failed_attempts"] = failed_pw
+            try:
+                save_meta_state(meta)
+            except HTTPException:
+                pass
+            remaining = SHARE_MAX_PASSWORD_ATTEMPTS - failed_pw
             badge = "one-time link · burns after download" if burn else "password protected"
             return HTMLResponse(
                 render_share_page(
@@ -2379,10 +2538,11 @@ async def access_share_post(share_id: str, request: Request):
                     form_action=f"/s/{share_id}",
                     require_password=True,
                     button_label="unlock & download",
-                    error_text="Incorrect password. Please try again.",
+                    error_text=f"Incorrect password ({remaining} attempts left).",
                     badge_text=badge,
                 ),
                 status_code=401,
+                headers=NO_STORE_HEADERS,
             )
 
     if not object_exists(key):
@@ -2394,6 +2554,7 @@ async def access_share_post(share_id: str, request: Request):
         return HTMLResponse(
             render_share_page("File Removed", "file no longer available", "The file behind this link was removed by the owner."),
             status_code=410,
+            headers=NO_STORE_HEADERS,
         )
 
     url = build_share_download_url(key, filename)
@@ -2401,8 +2562,27 @@ async def access_share_post(share_id: str, request: Request):
         meta["shares"].pop(share_id, None)
     else:
         item["downloads"] = int(item.get("downloads", 0)) + 1
+        item["failed_attempts"] = 0
     try:
         save_meta_state(meta)
     except HTTPException:
         pass
-    return RedirectResponse(url=url, status_code=303)
+
+    msg = (
+        "Your download is starting automatically. This Ghost Link has been burned, and the download button below stays valid for 5 minutes."
+        if burn
+        else "Your download is starting automatically. If it did not begin, click the button below within 5 minutes."
+    )
+    return HTMLResponse(
+        render_share_page(
+            title=filename,
+            heading=filename,
+            message=msg,
+            button_label="download file now",
+            badge_text="link burned · download ready" if burn else "download ready",
+            download_url=url,
+            auto_download=True,
+        ),
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+    )

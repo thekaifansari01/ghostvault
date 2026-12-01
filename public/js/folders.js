@@ -319,12 +319,12 @@ export function sortFileItems(list, mode, floatPinned = true) {
 export function getFolderViewItems(files, folders, currentFolder, query, filterType, sortBy, activeTag = null) {
   const q = (query || '').toLowerCase().trim();
   const scopePrefix = currentFolder ? `${currentFolder}/` : '';
-  const isCrossFolderFilter = filterType === 'pinned' || filterType === 'recent' || Boolean(activeTag);
+  const isHashTagQuery = q.startsWith('#') && q.length > 1;
+  const isCrossFolderFilter = filterType === 'pinned' || filterType === 'recent' || Boolean(activeTag) || isHashTagQuery;
   const isFiltering = Boolean(q) || filterType !== 'all' || Boolean(activeTag);
   const recentCutoff = Date.now() - 7 * 86400 * 1000;
 
   if (isFiltering) {
-    const isHashTagQuery = q.startsWith('#') && q.length > 1;
     const tagQuery = isHashTagQuery ? q.slice(1) : '';
     const notesMap = state.meta?.notes || {};
 
