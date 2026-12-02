@@ -14,7 +14,7 @@
 <link rel="apple-touch-icon" href="/assets/favicon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body data-theme="default">
@@ -73,7 +73,7 @@
           <span class="ghost-mouth"></span>
         </div>
       </div>
-      <strong>feed the ghost</strong>
+      <strong id="global-drop-title">feed the ghost</strong>
       <span id="global-drop-target">into: stash (root)</span>
     </div>
   </div>
@@ -88,7 +88,7 @@
           <span class="brand-logo-glow" aria-hidden="true"></span>
         </div>
         <h1 class="brand-name">Ghost<span>Vault</span></h1>
-        <p class="brand-tagline">your files · your rules · zero traces</p>
+        <p class="brand-tagline">stash it · lock it · zero traces</p>
       </header>
 
       <form id="login-form" autocomplete="on" novalidate>
@@ -96,7 +96,7 @@
           <label for="username">username</label>
           <div class="input-wrap">
             <input type="text" id="username" name="username"
-              placeholder="who goes there?"
+              placeholder="who's haunting today?"
               autocomplete="username" autocapitalize="off"
               autocorrect="off" spellcheck="false"
               aria-label="Username" required>
@@ -123,7 +123,7 @@
         </div>
 
         <button type="submit" class="btn-primary cursor-magnetic" id="login-btn">
-          <span class="btn-text">enter vault</span>
+          <span class="btn-text">slip inside</span>
           <svg class="btn-arrow" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
           <span class="btn-spinner hidden" aria-hidden="true"></span>
         </button>
@@ -180,7 +180,7 @@
       <div id="login-error" class="error" role="alert" aria-live="polite"></div>
     </div>
 
-    <p class="login-foot">press <kbd>enter</kbd> to jump in ✨</p>
+    <p class="login-foot">hit <kbd>enter</kbd> to slip in ✨</p>
   </div>
 </section>
 
@@ -190,17 +190,18 @@
     <div class="topbar-brand">
       <img src="/assets/favicon.png" alt="" class="brand-logo-sm" draggable="false">
       <span class="brand-name-sm">GhostVault</span>
+      <span class="brand-status-dot" aria-hidden="true"></span>
     </div>
 
     <div class="topbar-actions">
       <button type="button" id="session-key-pill" class="session-key-pill hidden cursor-magnetic" title="Session passphrase unlocked in RAM — click to clear">
         <span>🔓</span>
-        <span class="session-key-label">key active</span>
+        <span class="session-key-label">key loaded</span>
       </button>
 
       <button type="button" class="search-trigger cursor-magnetic" id="search-trigger" aria-label="Command palette">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-        <span>jump or run</span>
+        <span>summon anything…</span>
         <kbd>⌘K</kbd>
       </button>
 
@@ -232,8 +233,8 @@
 
     <section class="hero">
       <div class="hero-text">
-        <h2 id="hero-greeting">hey there <span class="wave">👋</span></h2>
-        <p>drop your files or folders, keep them safe. <span class="hl">nothing lingers</span> after you leave.</p>
+        <h2 id="hero-greeting">hey, ghost <span class="wave">👋</span></h2>
+        <p>stash your files or folders, vanish clean. <span class="hl">nothing lingers</span> after you bounce.</p>
       </div>
       <div class="hero-orbs" aria-hidden="true">
         <span class="orb orb-1"></span>
@@ -248,7 +249,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
         </div>
         <div class="stat-body">
-          <div class="stat-label">files</div>
+          <div class="stat-label">stashed</div>
           <div class="stat-value" id="stat-count">0</div>
         </div>
       </article>
@@ -259,7 +260,7 @@
         </div>
         <div class="stat-body">
           <div class="stat-label-row">
-            <span class="stat-label">storage</span>
+            <span class="stat-label">vault space</span>
             <span class="stat-quota-text" id="stat-quota-text">0% of 10 GB</span>
           </div>
           <div class="stat-value" id="stat-size">0 B</div>
@@ -294,7 +295,7 @@
         <path class="ghost-stroke-base" vector-effect="non-scaling-stroke" d="M 6 92 C 6 24, 150 6, 446 6 C 742 6, 886 24, 886 92 L 886 236 Q 846 264, 806 236 T 726 236 T 646 236 T 566 236 T 486 236 T 406 236 T 326 236 T 246 236 T 166 236 T 86 236 T 6 236 Z"/>
         <path class="ghost-stroke-glow" vector-effect="non-scaling-stroke" d="M 6 92 C 6 24, 150 6, 446 6 C 742 6, 886 24, 886 92 L 886 236 Q 846 264, 806 236 T 726 236 T 646 236 T 566 236 T 486 236 T 406 236 T 326 236 T 246 236 T 166 236 T 86 236 T 6 236 Z"/>
       </svg>
-      <span id="ghost-vibe-tag" class="ghost-vibe-tag" aria-hidden="true">👻 zero traces fr</span>
+      <span id="ghost-vibe-tag" class="ghost-vibe-tag" aria-hidden="true"><span class="ghost-vibe-dot"></span><span id="ghost-vibe-text">zero traces fr</span></span>
       <div class="upload-inner">
         <div class="ghost-face-wrap" aria-hidden="true">
           <span class="ghost-suction-ring"></span>
@@ -314,15 +315,15 @@
           </div>
         </div>
         <div class="upload-text">
-          <strong>drop files or folders — i won't snitch</strong>
-          <span>paste files or text · up to 500 MB (100 MB encrypted)</span>
+          <strong id="upload-title">drop it here — i won't snitch</strong>
+          <span id="upload-subtitle">ctrl+v works too · up to 500 MB · zero drama</span>
         </div>
         <div class="upload-quick-actions">
-          <button type="button" id="btn-browse-files" class="chip-btn cursor-magnetic">browse files</button>
-          <button type="button" id="btn-browse-folder" class="chip-btn cursor-magnetic">upload folder</button>
+          <button type="button" id="btn-browse-files" class="chip-btn cursor-magnetic">pick files</button>
+          <button type="button" id="btn-browse-folder" class="chip-btn cursor-magnetic">whole folder</button>
           <label class="encrypt-pill cursor-magnetic" title="Encrypt files in browser with AES-256 before uploading">
             <input type="checkbox" id="upload-encrypt-toggle">
-            <span>🔒 encrypt</span>
+            <span>🔒 stealth lock</span>
           </label>
         </div>
       </div>
@@ -333,12 +334,12 @@
         <h3 id="stash-heading">your stash</h3>
         <div class="section-header-right">
           <select id="sort-select" class="sort-select cursor-magnetic" aria-label="Sort files">
-            <option value="date-desc">newest first</option>
+            <option value="date-desc">fresh first</option>
             <option value="date-asc">oldest first</option>
             <option value="name-asc">name a–z</option>
             <option value="name-desc">name z–a</option>
-            <option value="size-desc">largest first</option>
-            <option value="size-asc">smallest first</option>
+            <option value="size-desc">heavy first</option>
+            <option value="size-asc">light first</option>
           </select>
           <span class="count-chip" id="files-count-chip"></span>
         </div>
@@ -349,7 +350,7 @@
         <div class="toolbar-btns">
           <button type="button" id="btn-encrypt-toolbar" class="tool-btn tool-btn-encrypt cursor-magnetic" aria-pressed="false" title="Encrypt uploads in browser (AES-256)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <span>encrypt</span>
+            <span>stealth</span>
           </button>
           <button type="button" id="btn-new-folder" class="tool-btn cursor-magnetic" title="New folder">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><path d="M12 10v6M9 13h6"/><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
@@ -363,9 +364,9 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
             <span>dir</span>
           </button>
-          <button type="button" id="btn-trash-toggle" class="tool-btn cursor-magnetic" title="Trash">
+          <button type="button" id="btn-trash-toggle" class="tool-btn cursor-magnetic" title="Graveyard">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-            <span>trash</span>
+            <span>graveyard</span>
             <span id="trash-badge" class="trash-badge hidden">0</span>
           </button>
         </div>
@@ -374,14 +375,14 @@
       <div id="trash-banner" class="trash-banner hidden">
         <div class="trash-banner-text">
           <div class="trash-banner-head">
-            <strong>trash</strong>
+            <strong>the graveyard</strong>
             <span id="trash-size-chip" class="trash-size-chip">0 B</span>
           </div>
-          <span>items auto-delete after 7 days</span>
+          <span>ghosts vanish forever after 7 days</span>
         </div>
         <div class="trash-banner-actions">
           <button type="button" id="btn-trash-back" class="btn-ghost bulk-btn cursor-magnetic">back to stash</button>
-          <button type="button" id="btn-empty-trash" class="btn-danger bulk-btn cursor-magnetic">empty trash</button>
+          <button type="button" id="btn-empty-trash" class="btn-danger bulk-btn cursor-magnetic">burn it all</button>
         </div>
       </div>
 
@@ -390,7 +391,7 @@
           <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
         </svg>
         <input type="text" id="stash-search" class="stash-search-input"
-          placeholder="search your stash or #tag..."
+          placeholder="hunt a file or #tag..."
           autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
           aria-label="Search files">
         <kbd class="stash-search-kbd">/</kbd>

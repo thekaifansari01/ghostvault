@@ -94,11 +94,11 @@ function setGreeting() {
   if (!heroGreeting) return;
   const h = new Date().getHours();
   let text, emoji;
-  if (h < 5) { text = 'still up'; emoji = '🌙'; }
-  else if (h < 12) { text = 'morning'; emoji = '☀️'; }
-  else if (h < 17) { text = 'afternoon'; emoji = '🌤️'; }
-  else if (h < 22) { text = 'evening'; emoji = '🌆'; }
-  else { text = 'late night'; emoji = '🌙'; }
+  if (h < 5) { text = '3am grind'; emoji = '🌙'; }
+  else if (h < 12) { text = 'morning, ghost'; emoji = '☀️'; }
+  else if (h < 17) { text = 'afternoon vibes'; emoji = '🌤️'; }
+  else if (h < 22) { text = 'evening, ghost'; emoji = '🌆'; }
+  else { text = 'late night mode'; emoji = '🌙'; }
   heroGreeting.innerHTML = `${text} <span class="wave">${emoji}</span>`;
 }
 
@@ -135,13 +135,33 @@ function toggleViewMode() {
 let ghostGulpTimer = null;
 
 function syncGhostVibeTag(overrideText = null) {
-  const tag = $('ghost-vibe-tag');
-  if (!tag) return;
+  const tagText = $('ghost-vibe-text');
+  if (!tagText) return;
   if (overrideText) {
-    tag.textContent = overrideText;
+    tagText.textContent = overrideText;
     return;
   }
-  tag.textContent = isUploadEncryptEnabled() ? '🕶️ stealth aes-256' : '👻 zero traces fr';
+  tagText.textContent = isUploadEncryptEnabled() ? 'stealth aes-256' : 'zero traces fr';
+}
+
+function syncGhostCopy() {
+  const stealth = isUploadEncryptEnabled();
+  const titleEl = $('upload-title');
+  const subEl = $('upload-subtitle');
+  const dropTitleEl = $('global-drop-title');
+  if (titleEl) {
+    titleEl.textContent = stealth
+      ? 'stealth mode on — eyes off'
+      : "drop it here — i won't snitch";
+  }
+  if (subEl) {
+    subEl.textContent = stealth
+      ? "aes-256 in your browser · even i can't peek · 100 MB max"
+      : 'ctrl+v works too · up to 500 MB · zero drama';
+  }
+  if (dropTitleEl) {
+    dropTitleEl.textContent = stealth ? 'feed the stealth ghost' : 'feed the ghost';
+  }
 }
 
 function triggerGhostGulp() {
@@ -150,7 +170,7 @@ function triggerGhostGulp() {
   uploadZone.classList.remove('ghost-gulp');
   void uploadZone.offsetWidth;
   uploadZone.classList.add('ghost-gulp');
-  syncGhostVibeTag('😋 nom nom · stashed');
+  syncGhostVibeTag('nom nom · stashed');
   ghostGulpTimer = setTimeout(() => {
     uploadZone.classList.remove('ghost-gulp');
     syncGhostVibeTag();
@@ -206,8 +226,10 @@ function setUploadEncrypt(enabled) {
     btn.classList.toggle('active', val);
     btn.setAttribute('aria-pressed', String(val));
   }
+  topbar?.classList.toggle('stealth-active', val);
   uploadZone?.classList.toggle('ghost-encrypted', val);
   globalDropOverlay?.classList.toggle('ghost-encrypted', val);
+  syncGhostCopy();
   syncGhostVibeTag();
 }
 
@@ -695,7 +717,7 @@ function updateTrashUI() {
   $('filter-bar').classList.toggle('hidden', state.trashMode);
   $('upload-zone').classList.toggle('hidden', state.trashMode);
   $('fab-upload')?.classList.toggle('hidden', state.trashMode);
-  $('stash-heading').textContent = state.trashMode ? 'trash bin' : 'your stash';
+  $('stash-heading').textContent = state.trashMode ? 'the graveyard' : 'your stash';
   bulkDownload.classList.toggle('hidden', state.trashMode);
   bulkMove.classList.toggle('hidden', state.trashMode);
   bulkRestore.classList.toggle('hidden', !state.trashMode);
@@ -882,9 +904,9 @@ function renderTrashItems(items, query) {
     countChip.textContent = '';
     filesList.innerHTML = `
       <div class="empty-state">
-        <div class="icon">🗑️</div>
-        <p>${query ? `no trash matches for "${escapeHtml(query)}"` : 'trash is empty'}</p>
-        <p class="hint">deleted files stay here for 7 days before auto-purge</p>
+        <div class="icon">🪦</div>
+        <p>${query ? `ghosted — nothing matched "${escapeHtml(query)}"` : 'graveyard is chill'}</p>
+        <p class="hint">deleted files haunt here for 7 days before vanishing</p>
       </div>`;
     return;
   }
@@ -941,16 +963,16 @@ function renderStashItems(subfolders, files, query) {
     if (query || state.filterType !== 'all' || state.activeTag) {
       filesList.innerHTML = `
         <div class="empty-state">
-          <div class="icon">🔍</div>
-          <p>no matching files</p>
+          <div class="icon">👻</div>
+          <p>ghosted — nothing matched</p>
           <p class="hint">try clearing search, filter, or tag</p>
         </div>`;
     } else {
       filesList.innerHTML = `
         <div class="empty-state">
-          <div class="icon">🌌</div>
-          <p>${state.currentFolder ? 'this folder is empty' : 'nothing here yet'}</p>
-          <p class="hint">drop files or folders anywhere to get started ✨</p>
+          <div class="icon">👻</div>
+          <p>${state.currentFolder ? "this folder's a ghost town" : 'ghost town in here'}</p>
+          <p class="hint">drop files or folders anywhere — i won't snitch ✨</p>
         </div>`;
     }
     return;
@@ -2232,7 +2254,7 @@ const CP_COMMANDS = [
   { id: 'folder-up', icon: '🗂️', label: 'Upload Folder', hint: 'keep or flat', run: () => { toggleCommandPalette(); folderInput.click(); } },
   { id: 'new-folder', icon: '📂', label: 'New Folder', hint: 'create here', run: () => { toggleCommandPalette(); createNewFolderAction(); } },
   { id: 'new-note', icon: '📝', label: 'New Note / Snippet', hint: 'quick text', run: () => { toggleCommandPalette(); openNoteModal(); } },
-  { id: 'encrypt-toggle', icon: '🔒', label: 'Toggle Upload Encryption', hint: 'AES-256', run: () => { setUploadEncrypt(!isUploadEncryptEnabled()); showToast(isUploadEncryptEnabled() ? 'upload encryption ON 🔒' : 'upload encryption OFF', 'info'); toggleCommandPalette(); } },
+  { id: 'encrypt-toggle', icon: '🔒', label: 'Toggle Stealth Encryption', hint: 'AES-256', run: () => { setUploadEncrypt(!isUploadEncryptEnabled()); showToast(isUploadEncryptEnabled() ? 'stealth mode ON 🔒' : 'stealth mode OFF', 'info'); toggleCommandPalette(); } },
   { id: 'storage', icon: '📊', label: 'Storage & Activity', hint: '10 GB quota', run: () => { toggleCommandPalette(); openStorageModal('overview'); } },
   { id: 'shares', icon: '🔗', label: 'Active Links & Embeds', hint: 'ghost links / public', run: () => { toggleCommandPalette(); openShareModal(null, 'active'); } },
   { id: 'grid', icon: '🔲', label: 'Toggle Grid / List View', hint: 'layout', run: () => { toggleCommandPalette(); toggleViewMode(); } },
@@ -2643,7 +2665,7 @@ loginForm.addEventListener('submit', async (e) => {
     return;
   }
 
-  setButtonLoading(loginBtn, true, 'enter vault', 'entering…');
+  setButtonLoading(loginBtn, true, 'slip inside', 'slipping in…');
   playSound('click');
 
   try {
@@ -2673,7 +2695,7 @@ loginForm.addEventListener('submit', async (e) => {
     loginError.textContent = err.message || 'Login failed';
     playSound('delete');
   } finally {
-    setButtonLoading(loginBtn, false, 'enter vault', 'entering…');
+    setButtonLoading(loginBtn, false, 'slip inside', 'slipping in…');
   }
 });
 
@@ -2824,11 +2846,11 @@ $('view-toggle-btn').addEventListener('click', toggleViewMode);
 $('upload-encrypt-toggle').addEventListener('change', () => {
   setUploadEncrypt(isUploadEncryptEnabled());
 });
-$('btn-encrypt-toolbar').addEventListener('click', () => {
-  setUploadEncrypt(!isUploadEncryptEnabled());
-  showToast(isUploadEncryptEnabled() ? 'upload encryption ON 🔒' : 'upload encryption OFF', 'info');
-  playSound('pop');
-});
+initCustomCursor();
+  initGhostZone();
+  setUploadEncrypt(isUploadEncryptEnabled());
+  initTiltOn(document.querySelectorAll('[data-tilt]'));
+  setGreeting();
 
 $('note-close').addEventListener('click', closeNoteModal);
 $('note-cancel').addEventListener('click', closeNoteModal);
