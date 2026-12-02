@@ -108,11 +108,51 @@ function applyTheme(theme) {
   try { localStorage.setItem('gv-theme', theme); } catch (_) {}
 }
 
-function toggleTheme() {
+function toggleTheme(e) {
   const next = state.theme === 'matcha' ? 'default' : 'matcha';
-  applyTheme(next);
-  playSound('success');
-  showToast(next === 'matcha' ? 'matcha mode on 🍵' : 'violet mode on 🎨', 'success');
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const finishFeedback = () => {
+    playSound('success');
+    showToast(next === 'matcha' ? 'matcha mode on 🍵' : 'violet mode on 🎨', 'success');
+  };
+
+  if (!document.startViewTransition || reduced) {
+    applyTheme(next);
+    finishFeedback();
+    return;
+  }
+
+  let x = window.innerWidth / 2;
+  let y = window.innerHeight / 2;
+  if (e && typeof e.clientX === 'number' && (e.clientX || e.clientY)) {
+    x = e.clientX;
+    y = e.clientY;
+  } else {
+    const btnRect = $('theme-btn')?.getBoundingClientRect();
+    if (btnRect && btnRect.width) {
+      x = btnRect.left + btnRect.width / 2;
+      y = btnRect.top + btnRect.height / 2;
+    }
+  }
+
+  const maxR = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y),
+  );
+  const root = document.documentElement;
+  root.style.setProperty('--ripple-x', `${x}px`);
+  root.style.setProperty('--ripple-y', `${y}px`);
+  root.style.setProperty('--ripple-r', `${maxR}px`);
+  root.classList.add('theme-ripple');
+
+  const transition = document.startViewTransition(() => {
+    applyTheme(next);
+  });
+
+  finishFeedback();
+  transition.finished.finally(() => {
+    root.classList.remove('theme-ripple');
+  });
 }
 
 function applyViewMode(mode) {
@@ -282,6 +322,46 @@ function initCustomCursor() {
     cursor.classList.remove('hover');
     follower.classList.remove('hover');
   });
+
+  const releaseCursor = () => {
+    cursor.classList.remove('pressed');
+    follower.classList.remove('pressed');
+  };
+
+  document.addEventListener('pointerdown', () => {
+    cursor.classList.add('pressed');
+    follower.classList.add('pressed');
+  }, { passive: true });
+  document.addEventListener('pointerup', releaseCursor, { passive: true });
+  window.addEventListener('blur', releaseCursor);
+}
+
+function initCardSpotlight() {
+  if (window.matchMedia('(hover: none)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  let activeEl = null;
+  let px = 0;
+  let py = 0;
+  let rafId = null;
+
+  const paint = () => {
+    rafId = null;
+    if (!activeEl || !document.contains(activeEl)) return;
+    const rect = activeEl.getBoundingClientRect();
+    activeEl.style.setProperty('--mx', `${(px - rect.left).toFixed(1)}px`);
+    activeEl.style.setProperty('--my', `${(py - rect.top).toFixed(1)}px`);
+  };
+
+  document.addEventListener('mousemove', (e) => {
+    const card = e.target.closest?.('.stat-card, .file-row');
+    if (!card) {
+      activeEl = null;
+      return;
+    }
+    activeEl = card;
+    px = e.clientX;
+    py = e.clientY;
+    if (!rafId) rafId = requestAnimationFrame(paint);
+  }, { passive: true });
 }
 
 function destroyTiltIn(container) {
@@ -2847,6 +2927,7 @@ $('upload-encrypt-toggle').addEventListener('change', () => {
   setUploadEncrypt(isUploadEncryptEnabled());
 });
 initCustomCursor();
+  initCardSpotlight();
   initGhostZone();
   setUploadEncrypt(isUploadEncryptEnabled());
   initTiltOn(document.querySelectorAll('[data-tilt]'));
