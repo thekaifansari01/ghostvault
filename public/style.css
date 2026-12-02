@@ -2659,15 +2659,23 @@ input:-webkit-autofill:focus {
   color: var(--violet);
 }
 
-.stash-search-input {
+.stash-search input.stash-search-input {
   flex: 1;
   min-width: 0;
   background: transparent;
   border: none;
+  border-radius: 0;
   outline: none;
+  box-shadow: none;
   color: var(--text);
   font-size: 14px;
   padding: 0;
+}
+
+.stash-search input.stash-search-input:focus {
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 
 .stash-search-input::placeholder { color: var(--text-muted); }
@@ -3202,68 +3210,45 @@ input:-webkit-autofill:focus {
 
 .file-actions .more-btn { display: none; }
 
-.files-list.grid-view .file-row {
-  flex-direction: column;
-  align-items: stretch;
-  padding: 11px;
-  gap: 10px;
-  border-radius: 22px;
-}
-
-.files-list.grid-view .file-row:hover { transform: translateY(-4px); }
-
-.grid-thumb-box {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 16 / 11;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.04);
-  overflow: hidden;
-  display: flex;
+.file-actions button {
+  width: 35px;
+  height: 35px;
+  padding: 0;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  cursor: pointer;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 34px;
-  cursor: pointer;
+  transition: background 0.18s, border-color 0.18s, color 0.18s, opacity 0.22s, transform 0.24s var(--spring), box-shadow 0.2s;
 }
 
-.grid-thumb-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 0;
-  transition: opacity 0.3s ease, transform 0.45s var(--ease-out);
-}
+@media (hover: hover) and (pointer: fine) and (min-width: 721px) {
+  .files-list:not(.grid-view) .file-row[draggable="true"] .file-actions > .share-btn,
+  .files-list:not(.grid-view) .file-row[draggable="true"] .file-actions > .info-btn,
+  .files-list:not(.grid-view) .file-row[draggable="true"] .file-actions > .move-btn,
+  .files-list:not(.grid-view) .file-row[draggable="true"] .file-actions > .rename-btn,
+  .files-list:not(.grid-view) .file-row[draggable="true"] .file-actions > .del-btn {
+    opacity: 0;
+    transform: translateX(8px) scale(0.84);
+    pointer-events: none;
+  }
 
-.grid-thumb-img.loaded { opacity: 1; }
+  .files-list:not(.grid-view) .file-row[draggable="true"]:hover .file-actions > button,
+  .files-list:not(.grid-view) .file-row[draggable="true"]:focus-within .file-actions > button,
+  .files-list:not(.grid-view) .file-row[draggable="true"].kb-focused .file-actions > button,
+  .files-list:not(.grid-view) .file-row[draggable="true"].selected .file-actions > button {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+    pointer-events: auto;
+  }
 
-.files-list.grid-view .file-row:hover .grid-thumb-img.loaded {
-  transform: scale(1.06);
-}
-
-.grid-thumb-box .file-check {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  z-index: 2;
-  background: rgba(10, 10, 18, 0.72);
-}
-
-.files-list.grid-view .file-actions {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-}
-
-.files-list.grid-view .folder-row .file-actions {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.files-list.grid-view .file-actions button {
-  width: 100%;
-  height: 33px;
-  border-radius: 999px;
+  .files-list:not(.grid-view) .file-row[draggable="true"]:hover .file-actions > .info-btn   { transition-delay: 25ms; }
+  .files-list:not(.grid-view) .file-row[draggable="true"]:hover .file-actions > .move-btn   { transition-delay: 50ms; }
+  .files-list:not(.grid-view) .file-row[draggable="true"]:hover .file-actions > .rename-btn { transition-delay: 75ms; }
+  .files-list:not(.grid-view) .file-row[draggable="true"]:hover .file-actions > .del-btn    { transition-delay: 100ms; }
 }
 
 .file-actions button:hover  { transform: translateY(-3px) scale(1.08); }
