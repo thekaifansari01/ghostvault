@@ -28,6 +28,7 @@ export const state = {
     tags: {},
     notes: {},
     shares: [],
+    public_assets: [],
     activity: [],
   },
   filteredFiles: [],
@@ -191,6 +192,15 @@ export function getFileCategory(key) {
 
 export function isPinned(key) {
   return Boolean(key && Array.isArray(state.meta?.pinned) && state.meta.pinned.includes(key));
+}
+
+export function getPublicAsset(key) {
+  if (!key || !Array.isArray(state.meta?.public_assets)) return null;
+  return state.meta.public_assets.find((a) => a.key === key) || null;
+}
+
+export function isPublicAsset(key) {
+  return Boolean(getPublicAsset(key));
 }
 
 export function getFileTags(key) {

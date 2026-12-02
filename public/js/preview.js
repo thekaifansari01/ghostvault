@@ -1,7 +1,7 @@
 import {
   $, state, api, ICON_COPY, ICON_CHECK,
   escapeHtml, escapeRegex, formatSize, displayName, baseDisplayName,
-  getFileExtension, isEncryptedKey, isPinned, debounce,
+  getFileExtension, isEncryptedKey, isPinned, isPublicAsset, debounce,
   playSound, showToast, showConfirm, trapFocus, copyTextToClipboard, loadScript,
 } from './api.js';
 import { encryptBuffer, decryptWithSession, guessMimeFromName } from './crypto.js';
@@ -711,6 +711,16 @@ export function refreshPreviewPinState() {
   const pinned = isPinned(pState.key);
   btn.classList.toggle('pinned', pinned);
   btn.setAttribute('title', pinned ? 'unpin file' : 'pin file');
+
+  const badge = $('preview-badge');
+  if (badge && !isEncryptedKey(pState.key)) {
+    if (isPublicAsset(pState.key)) {
+      badge.textContent = '🌐 public';
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+  }
 }
 
 function resetPreviewHeader() {

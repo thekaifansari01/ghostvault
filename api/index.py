@@ -82,6 +82,7 @@ PARTIAL_TEXT_BYTES = 512 * 1024
 SNIFF_BYTES = 8192
 PRESIGN_EXPIRY_SECONDS = 300
 SHARE_PRESIGN_EXPIRY_SECONDS = 300
+PUBLIC_PRESIGN_EXPIRY_SECONDS = 600
 SHARE_MAX_PASSWORD_ATTEMPTS = 10
 MAX_BATCH_UPLOAD = 50
 MAX_BATCH_DOWNLOAD = 100
@@ -117,6 +118,14 @@ NO_STORE_HEADERS = {
     "Pragma": "no-cache",
 }
 
+PUBLIC_CACHE_HEADERS = {
+    "Cache-Control": "public, max-age=60",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+}
+
+OFFICE_EMBED_EXTENSIONS = {"doc", "docx", "xls", "xlsx", "ppt", "pptx"}
+
 BLOCKED_EXTENSIONS = {
     "exe", "bat", "cmd", "com", "msi", "dll", "scr", "vbs", "vbe",
     "jse", "wsf", "wsh", "ps1", "psm1", "jar", "app", "deb",
@@ -141,7 +150,7 @@ MEDIA_AUDIO_EXTENSIONS = {"mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"}
 OFFICE_PREVIEW_EXTENSIONS = {"docx", "xlsx", "xls"}
 ARCHIVE_PREVIEW_EXTENSIONS = {"zip"}
 
-SW_SCRIPT = """const SHELL_CACHE = 'gv-shell-v3';
+SW_SCRIPT = """const SHELL_CACHE = 'gv-shell-v4';
 const SHARE_CACHE = 'gv-share-v1';
 const SHELL_ASSETS = ['/', '/style.css', '/assets/favicon.png'];
 
@@ -199,7 +208,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/s/')) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/s/') || url.pathname.startsWith('/p/') || url.pathname.startsWith('/e/')) return;
 
   event.respondWith(
     fetch(req)
@@ -245,10 +254,29 @@ app.add_middleware(
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
+        path = request.url.path
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+
+        if path.startswith("/p/"):
+            response.headers["Content-Security-Policy"] = "frame-ancestors *;"
+            return response
+
+        if path.startswith("/e/"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "img-src 'self' https: data: blob:; "
+                "media-src 'self' https: data: blob:; "
+                "style-src 'self' 'unsafe-inline'; "
+                "frame-src 'self' https: data: blob:; "
+                "frame-ancestors *; "
+                "object-src 'none'; "
+                "base-uri 'self';"
+            )
+            return response
+
+        response.headers["X-Frame-Options"] = "DENY"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             "img-src 'self' https: data: blob:; "
@@ -347,6 +375,7 @@ def default_meta_state() -> dict:
         "tags": {},
         "notes": {},
         "shares": {},
+        "public_assets": {},
         "activity": [],
     }
 
@@ -376,6 +405,12 @@ def load_meta_state() -> dict:
                 base["shares"] = {
                     str(k): v
                     for k, v in data["shares"].items()
+                    if isinstance(v, dict)
+                }
+            if isinstance(data.get("public_assets"), dict):
+                base["public_assets"] = {
+                    str(k): v
+                    for k, v in data["public_assets"].items()
                     if isinstance(v, dict)
                 }
             if isinstance(data.get("activity"), list):
@@ -456,6 +491,37 @@ def serialize_shares(meta: dict, base_url: str, active_keys: Optional[set] = Non
     return out
 
 
+def build_public_urls(base_url: str, asset_id: str, filename: str) -> Tuple[str, str]:
+    safe_slug = quote(filename, safe="._-")
+    direct_url = f"{base_url}/p/{asset_id}/{safe_slug}"
+    embed_url = f"{base_url}/e/{asset_id}"
+    return direct_url, embed_url
+
+
+def serialize_public_assets(meta: dict, base_url: str, active_keys: Optional[set] = None) -> List[dict]:
+    out = []
+    for aid, item in meta.get("public_assets", {}).items():
+        key = item.get("key", "")
+        if not key or (active_keys is not None and key not in active_keys):
+            continue
+        filename = item.get("filename") or extract_display_name(key)
+        if filename.lower().endswith(".gvenc"):
+            continue
+        ct = item.get("content_type") or guess_content_type_for_name(filename)
+        direct_url, embed_url = build_public_urls(base_url, aid, filename)
+        out.append({
+            "id": aid,
+            "key": key,
+            "filename": filename,
+            "content_type": ct,
+            "created_at": int(item.get("created_at", 0)),
+            "direct_url": direct_url,
+            "embed_url": embed_url,
+        })
+    out.sort(key=lambda x: x["created_at"], reverse=True)
+    return out
+
+
 def remap_meta_keys(meta: dict, key_map: Dict[str, str]) -> bool:
     if not key_map:
         return False
@@ -491,6 +557,17 @@ def remap_meta_keys(meta: dict, key_map: Dict[str, str]) -> bool:
             item["filename"] = extract_display_name(new_k)
             changed = True
 
+    public_assets = meta.get("public_assets", {})
+    for item in public_assets.values():
+        old_k = item.get("key")
+        if old_k in key_map:
+            new_k = key_map[old_k]
+            new_name = extract_display_name(new_k)
+            item["key"] = new_k
+            item["filename"] = new_name
+            item["content_type"] = guess_content_type_for_name(new_name)
+            changed = True
+
     return changed
 
 
@@ -509,6 +586,13 @@ def clean_meta_on_trash(meta: dict, keys: set) -> bool:
     for sid in dead_shares:
         shares.pop(sid, None)
         changed = True
+
+    public_assets = meta.get("public_assets", {})
+    dead_public = [aid for aid, item in public_assets.items() if item.get("key") in keys]
+    for aid in dead_public:
+        public_assets.pop(aid, None)
+        changed = True
+
     return changed
 
 
@@ -1005,6 +1089,10 @@ class ShareRequest(BaseModel):
     password: str = ""
 
 
+class PublicPublishRequest(BaseModel):
+    key: str
+
+
 class PinRequest(BaseModel):
     key: str
     pinned: bool
@@ -1390,6 +1478,7 @@ def list_files(request: Request, user: str = Depends(verify_token)):
             "tags": {k: v for k, v in meta.get("tags", {}).items() if k in active_key_set and v},
             "notes": {k: v for k, v in meta.get("notes", {}).items() if k in active_key_set and v},
             "shares": serialize_shares(meta, base_url, active_key_set),
+            "public_assets": serialize_public_assets(meta, base_url, active_key_set),
             "activity": meta.get("activity", [])[:MAX_ACTIVITY_LOG],
         },
     }
@@ -2585,4 +2674,310 @@ async def access_share_post(share_id: str, request: Request):
         ),
         status_code=200,
         headers=NO_STORE_HEADERS,
+    )
+
+
+def render_embed_page(filename: str, content_type: str, direct_url: str, not_found: bool = False) -> str:
+    safe_name = html.escape(filename or "GhostVault Asset")
+    safe_url = html.escape(direct_url or "", quote=True)
+
+    if not_found:
+        return (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Unavailable · GhostVault</title>"
+            "<style>*{box-sizing:border-box;margin:0;padding:0}"
+            "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#050509;color:#f5f5fa;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}"
+            ".card{max-width:380px;width:100%;background:rgba(20,20,32,.9);border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:28px 24px;text-align:center}"
+            "h1{font-size:17px;margin-bottom:8px}p{font-size:13px;color:#9a9ab0;line-height:1.5}</style>"
+            "</head><body><div class='card'><h1>asset unavailable</h1>"
+            "<p>this public link was unpublished or the file was removed.</p></div></body></html>"
+        )
+
+    ext = extract_extension(filename)
+    ct = (content_type or "").split(";")[0].strip().lower()
+    is_image = ext in MEDIA_IMAGE_EXTENSIONS or ext == "svg" or ct.startswith("image/")
+    is_video = ext in MEDIA_VIDEO_EXTENSIONS or ct.startswith("video/")
+    is_audio = ext in MEDIA_AUDIO_EXTENSIONS or ct.startswith("audio/")
+    is_pdf = ext == "pdf" or ct == "application/pdf"
+    is_office = ext in OFFICE_EMBED_EXTENSIONS
+    is_plain_text = ext not in {"html", "htm", "xhtml"} and (ext in TEXT_EXTENSIONS or ct.startswith("text/") or ct == "application/json")
+
+    if is_image:
+        stage = f'<div class="stage center"><img class="media-img" src="{safe_url}" alt="{safe_name}"></div>'
+    elif is_video:
+        stage = f'<div class="stage center"><video class="media-video" src="{safe_url}" controls playsinline preload="metadata"></video></div>'
+    elif is_audio:
+        stage = (
+            '<div class="stage center"><div class="card">'
+            f'<div class="icon">🎵</div><div class="fname">{safe_name}</div>'
+            f'<audio class="media-audio" src="{safe_url}" controls preload="metadata"></audio>'
+            '</div></div>'
+        )
+    elif is_pdf:
+        stage = f'<iframe class="media-frame" src="{safe_url}" title="{safe_name}"></iframe>'
+    elif is_office:
+        office_src = f"https://view.officeapps.live.com/op/embed.aspx?src={quote(direct_url, safe='')}"
+        stage = f'<iframe class="media-frame" src="{html.escape(office_src, quote=True)}" title="{safe_name}" allowfullscreen></iframe>'
+    elif is_plain_text:
+        stage = f'<iframe class="media-frame media-light" src="{safe_url}" title="{safe_name}"></iframe>'
+    else:
+        stage = (
+            '<div class="stage center"><div class="card">'
+            f'<div class="icon">📄</div><div class="fname">{safe_name}</div>'
+            f'<a class="open-btn" href="{safe_url}" target="_blank" rel="noopener">open / download</a>'
+            '</div></div>'
+        )
+
+    return (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{safe_name} · GhostVault</title>"
+        "<style>"
+        "*{box-sizing:border-box;margin:0;padding:0}"
+        "html,body{width:100%;height:100%;background:#050509;color:#f5f5fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;overflow:hidden}"
+        ".stage{width:100%;height:100%;display:flex;padding:12px}"
+        ".center{align-items:center;justify-content:center}"
+        ".media-img{max-width:100%;max-height:100%;object-fit:contain;border-radius:10px}"
+        ".media-video{max-width:100%;max-height:100%;width:100%;border-radius:10px;background:#000}"
+        ".media-audio{width:100%;margin-top:14px}"
+        ".media-frame{width:100%;height:100%;border:none;display:block;background:#0a0a12}"
+        ".media-light{background:#fff}"
+        ".card{width:100%;max-width:420px;background:rgba(20,20,32,.9);border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:28px 22px;text-align:center}"
+        ".icon{font-size:38px;margin-bottom:10px}"
+        ".fname{font-size:14.5px;font-weight:600;word-break:break-word;margin-bottom:14px}"
+        ".open-btn{display:inline-block;padding:11px 18px;border-radius:10px;background:linear-gradient(135deg,#a855f7,#ec4899 50%,#22d3ee);color:#fff;font-size:13.5px;font-weight:600;text-decoration:none}"
+        ".fab-open{position:fixed;right:12px;bottom:12px;z-index:10;padding:7px 12px;border-radius:999px;background:rgba(12,12,22,.82);border:1px solid rgba(255,255,255,.18);color:#e4e4f4;font-size:11.5px;font-family:monospace;text-decoration:none;backdrop-filter:blur(10px)}"
+        ".fab-open:hover{background:rgba(168,85,247,.32);border-color:#a855f7;color:#fff}"
+        "</style></head><body>"
+        f"{stage}"
+        f'<a class="fab-open" href="{safe_url}" target="_blank" rel="noopener">open ↗</a>'
+        "</body></html>"
+    )
+
+
+def build_public_inline_url(key: str, filename: str, content_type: str) -> str:
+    ext = extract_extension(filename)
+    inline = ext not in {"html", "htm", "xhtml"}
+    ct = content_type or guess_content_type_for_name(filename)
+    disposition = build_content_disposition(filename, inline=inline)
+    try:
+        return s3.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": B2_BUCKET_NAME,
+                "Key": key,
+                "ResponseContentDisposition": disposition,
+                "ResponseContentType": ct,
+            },
+            ExpiresIn=PUBLIC_PRESIGN_EXPIRY_SECONDS,
+        )
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=503, detail="Failed to prepare public asset URL")
+
+
+def resolve_public_asset_item(asset_id: str) -> Tuple[Optional[dict], Optional[dict]]:
+    if not SHARE_ID_RE.fullmatch(asset_id or ""):
+        return None, None
+    meta = load_meta_state()
+    item = meta.get("public_assets", {}).get(asset_id)
+    if not item:
+        return meta, None
+    key = item.get("key", "")
+    filename = item.get("filename") or extract_display_name(key)
+    if not key or filename.lower().endswith(".gvenc"):
+        return meta, None
+    return meta, item
+
+
+@app.post("/api/public/publish")
+def publish_public_asset(req: PublicPublishRequest, request: Request, user: str = Depends(verify_token)):
+    rate_limit("public_manage", user, max_requests=60, window_seconds=3600)
+
+    head = head_object_or_404(req.key)
+    disp_name = extract_display_name(req.key)
+    if disp_name.lower().endswith(".gvenc"):
+        raise HTTPException(status_code=400, detail="Encrypted files cannot be published publicly.")
+
+    content_type = resolve_content_type(req.key, head.get("ContentType", ""))
+    base_url = build_public_base_url(request)
+    meta = load_meta_state()
+    public_assets = meta.setdefault("public_assets", {})
+
+    for existing_id, existing in public_assets.items():
+        if existing.get("key") == req.key:
+            direct_url, embed_url = build_public_urls(base_url, existing_id, disp_name)
+            return {
+                "id": existing_id,
+                "key": req.key,
+                "filename": disp_name,
+                "content_type": existing.get("content_type") or content_type,
+                "created_at": int(existing.get("created_at", 0)),
+                "direct_url": direct_url,
+                "embed_url": embed_url,
+                "already_published": True,
+            }
+
+    asset_id = secrets.token_urlsafe(7)
+    while asset_id in public_assets:
+        asset_id = secrets.token_urlsafe(7)
+
+    now = int(time.time())
+    public_assets[asset_id] = {
+        "key": req.key,
+        "filename": disp_name,
+        "content_type": content_type,
+        "created_at": now,
+    }
+    append_activity(meta, "publish", disp_name)
+    save_meta_state(meta)
+
+    direct_url, embed_url = build_public_urls(base_url, asset_id, disp_name)
+    return {
+        "id": asset_id,
+        "key": req.key,
+        "filename": disp_name,
+        "content_type": content_type,
+        "created_at": now,
+        "direct_url": direct_url,
+        "embed_url": embed_url,
+        "already_published": False,
+    }
+
+
+@app.get("/api/public/assets")
+def list_public_assets(request: Request, user: str = Depends(verify_token)):
+    rate_limit("public_manage", user, max_requests=120, window_seconds=3600)
+    meta = load_meta_state()
+    base_url = build_public_base_url(request)
+    return {"assets": serialize_public_assets(meta, base_url)}
+
+
+@app.delete("/api/public/{asset_id}")
+def unpublish_public_asset(asset_id: str, request: Request, user: str = Depends(verify_token)):
+    rate_limit("public_manage", user, max_requests=120, window_seconds=3600)
+    if not SHARE_ID_RE.fullmatch(asset_id or ""):
+        raise HTTPException(status_code=404, detail="Public link not found")
+
+    meta = load_meta_state()
+    removed = meta.get("public_assets", {}).pop(asset_id, None)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Public link not found")
+
+    append_activity(meta, "unpublish", removed.get("filename") or asset_id)
+    save_meta_state(meta)
+    return {"status": "unpublished", "id": asset_id}
+
+
+@app.options("/p/{asset_id}")
+@app.options("/p/{asset_id}/{slug:path}")
+def access_public_asset_options(asset_id: str, slug: str = ""):
+    return Response(status_code=204, headers=PUBLIC_CACHE_HEADERS)
+
+
+@app.head("/p/{asset_id}")
+@app.head("/p/{asset_id}/{slug:path}")
+def access_public_asset_head(asset_id: str, request: Request, slug: str = ""):
+    client_ip = get_client_ip(request)
+    rate_limit("public_asset", client_ip, max_requests=300, window_seconds=300)
+
+    meta, item = resolve_public_asset_item(asset_id)
+    if not item:
+        return Response(status_code=404, headers=NO_STORE_HEADERS)
+
+    key = item.get("key", "")
+    filename = item.get("filename") or extract_display_name(key)
+    try:
+        head = s3.head_object(Bucket=B2_BUCKET_NAME, Key=key)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            if meta is not None:
+                meta.get("public_assets", {}).pop(asset_id, None)
+                try:
+                    save_meta_state(meta)
+                except HTTPException:
+                    pass
+            return Response(status_code=404, headers=NO_STORE_HEADERS)
+        return Response(status_code=503, headers=NO_STORE_HEADERS)
+    except BotoCoreError:
+        return Response(status_code=503, headers=NO_STORE_HEADERS)
+
+    ct = item.get("content_type") or resolve_content_type(key, head.get("ContentType", ""))
+    ext = extract_extension(filename)
+    inline = ext not in {"html", "htm", "xhtml"}
+    headers = {
+        **PUBLIC_CACHE_HEADERS,
+        "Content-Type": ct,
+        "Content-Length": str(int(head.get("ContentLength", 0))),
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": build_content_disposition(filename, inline=inline),
+    }
+    return Response(status_code=200, headers=headers)
+
+
+@app.get("/p/{asset_id}")
+@app.get("/p/{asset_id}/{slug:path}")
+def access_public_asset_get(asset_id: str, request: Request, slug: str = ""):
+    client_ip = get_client_ip(request)
+    rate_limit("public_asset", client_ip, max_requests=300, window_seconds=300)
+
+    meta, item = resolve_public_asset_item(asset_id)
+    if not item:
+        return Response(status_code=404, content="Asset not found", media_type="text/plain", headers=NO_STORE_HEADERS)
+
+    key = item.get("key", "")
+    filename = item.get("filename") or extract_display_name(key)
+    if not object_exists(key):
+        if meta is not None:
+            meta.get("public_assets", {}).pop(asset_id, None)
+            try:
+                save_meta_state(meta)
+            except HTTPException:
+                pass
+        return Response(status_code=404, content="Asset not found", media_type="text/plain", headers=NO_STORE_HEADERS)
+
+    ct = item.get("content_type") or guess_content_type_for_name(filename)
+    url = build_public_inline_url(key, filename, ct)
+    return RedirectResponse(url=url, status_code=302, headers=PUBLIC_CACHE_HEADERS)
+
+
+@app.head("/e/{asset_id}")
+def access_public_embed_head(asset_id: str, request: Request):
+    client_ip = get_client_ip(request)
+    rate_limit("public_asset", client_ip, max_requests=300, window_seconds=300)
+
+    _, item = resolve_public_asset_item(asset_id)
+    if not item or not object_exists(item.get("key", "")):
+        return Response(status_code=404, headers=NO_STORE_HEADERS)
+    return Response(status_code=200, headers={"Cache-Control": "public, max-age=60"})
+
+
+@app.get("/e/{asset_id}")
+def access_public_embed_get(asset_id: str, request: Request):
+    client_ip = get_client_ip(request)
+    rate_limit("public_asset", client_ip, max_requests=300, window_seconds=300)
+
+    meta, item = resolve_public_asset_item(asset_id)
+    if not item:
+        return HTMLResponse(render_embed_page("", "", "", not_found=True), status_code=404, headers=NO_STORE_HEADERS)
+
+    key = item.get("key", "")
+    filename = item.get("filename") or extract_display_name(key)
+    if not object_exists(key):
+        if meta is not None:
+            meta.get("public_assets", {}).pop(asset_id, None)
+            try:
+                save_meta_state(meta)
+            except HTTPException:
+                pass
+        return HTMLResponse(render_embed_page("", "", "", not_found=True), status_code=404, headers=NO_STORE_HEADERS)
+
+    base_url = build_public_base_url(request)
+    direct_url, _ = build_public_urls(base_url, asset_id, filename)
+    ct = item.get("content_type") or guess_content_type_for_name(filename)
+    return HTMLResponse(
+        render_embed_page(filename, ct, direct_url, not_found=False),
+        status_code=200,
+        headers={"Cache-Control": "public, max-age=60"},
     )

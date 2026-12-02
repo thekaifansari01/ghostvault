@@ -584,11 +584,12 @@
   <div class="modal-backdrop" data-close-share></div>
   <div class="confirm-content wide-modal">
     <div class="confirm-icon">🔗</div>
-    <h4 id="share-title">ghost links</h4>
+    <h4 id="share-title">share &amp; embeds</h4>
 
     <div class="modal-tabs" role="tablist">
-      <button type="button" id="share-tab-new" class="modal-tab active cursor-magnetic" role="tab">new link</button>
-      <button type="button" id="share-tab-active" class="modal-tab cursor-magnetic" role="tab">active links (<span id="share-active-count">0</span>)</button>
+      <button type="button" id="share-tab-new" class="modal-tab active cursor-magnetic" role="tab">ghost link</button>
+      <button type="button" id="share-tab-public" class="modal-tab cursor-magnetic" role="tab">public embed</button>
+      <button type="button" id="share-tab-active" class="modal-tab cursor-magnetic" role="tab">active (<span id="share-active-count">0</span>)</button>
     </div>
 
     <div id="share-panel-new">
@@ -616,6 +617,51 @@
       <div class="confirm-actions">
         <button type="button" class="btn-ghost cursor-magnetic" id="share-close">close</button>
         <button type="button" class="btn-accent cursor-magnetic" id="share-generate-btn">generate link</button>
+      </div>
+    </div>
+
+    <div id="share-panel-public" class="hidden">
+      <p id="public-filename" class="rename-subtitle"></p>
+
+      <div id="public-unpublished-box">
+        <p class="public-desc">publish a permanent, revocable direct link to embed images, videos, PDFs, or office docs on any webpage.</p>
+        <div class="confirm-actions">
+          <button type="button" class="btn-ghost cursor-magnetic" id="public-close-unpub">close</button>
+          <button type="button" class="btn-accent cursor-magnetic" id="public-publish-btn">make public</button>
+        </div>
+      </div>
+
+      <div id="public-published-box" class="hidden">
+        <div class="public-status-pill">🌐 public · live on any webpage</div>
+
+        <div class="public-snippet-group">
+          <span class="public-snippet-label">direct url</span>
+          <div class="share-result-wrap">
+            <input type="text" id="public-direct-input" class="share-url-input" readonly>
+            <button type="button" id="public-copy-direct" class="btn-accent bulk-btn cursor-magnetic">copy</button>
+          </div>
+        </div>
+
+        <div class="public-snippet-group">
+          <span id="public-embed-label" class="public-snippet-label">embed code</span>
+          <div class="share-result-wrap">
+            <input type="text" id="public-embed-input" class="share-url-input" readonly>
+            <button type="button" id="public-copy-embed" class="btn-ghost bulk-btn cursor-magnetic">copy</button>
+          </div>
+        </div>
+
+        <div class="public-snippet-group">
+          <span class="public-snippet-label">viewer page</span>
+          <div class="share-result-wrap">
+            <input type="text" id="public-viewer-input" class="share-url-input" readonly>
+            <button type="button" id="public-copy-viewer" class="btn-ghost bulk-btn cursor-magnetic">copy</button>
+          </div>
+        </div>
+
+        <div class="confirm-actions">
+          <button type="button" class="btn-ghost cursor-magnetic" id="public-close-btn">close</button>
+          <button type="button" class="btn-danger cursor-magnetic" id="public-unpublish-btn">unpublish</button>
+        </div>
       </div>
     </div>
 

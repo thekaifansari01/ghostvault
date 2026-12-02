@@ -2,7 +2,7 @@ import {
   API, $, state, api, ICON_DL, STORAGE_QUOTA_BYTES,
   escapeHtml, escapeRegex, formatSize, relativeTime, formatFullDate,
   splitKeyPath, displayName, baseDisplayName, isEncryptedKey,
-  getFileMeta, getFileCategory, isPinned, getFileTags, getAllUniqueTags,
+  getFileMeta, getFileCategory, getFileExtension, isPinned, isPublicAsset, getPublicAsset, getFileTags, getAllUniqueTags,
   encodeKeyPath, debounce,
   playSound, applyMute, toggleSound, showToast, trapFocus, copyTextToClipboard,
   showConfirm, closeConfirm, showRename, closeRename,
@@ -324,7 +324,9 @@ function closeAllModals() {
 }
 
 function updateSharesBadge() {
-  const count = Array.isArray(state.meta?.shares) ? state.meta.shares.length : 0;
+  const shareCount = Array.isArray(state.meta?.shares) ? state.meta.shares.length : 0;
+  const pubCount = Array.isArray(state.meta?.public_assets) ? state.meta.public_assets.length : 0;
+  const count = shareCount + pubCount;
   const badge = $('shares-badge');
   if (badge) {
     badge.textContent = String(count);
@@ -491,7 +493,7 @@ function doLogout(message = '', instant = false) {
   state.trash = [];
   state.trashSize = 0;
   state.versionsSize = 0;
-  state.meta = { pinned: [], tags: {}, notes: {}, shares: [], activity: [] };
+  state.meta = { pinned: [], tags: {}, notes: {}, shares: [], public_assets: [], activity: [] };
   state.filteredFiles = [];
   state.visibleFolders = [];
   state.selectedKeys.clear();
@@ -552,6 +554,7 @@ async function loadFiles(showSkeleton = true) {
       tags: data.meta?.tags && typeof data.meta.tags === 'object' ? data.meta.tags : {},
       notes: data.meta?.notes && typeof data.meta.notes === 'object' ? data.meta.notes : {},
       shares: Array.isArray(data.meta?.shares) ? data.meta.shares : [],
+      public_assets: Array.isArray(data.meta?.public_assets) ? data.meta.public_assets : [],
       activity: Array.isArray(data.meta?.activity) ? data.meta.activity : [],
     };
     state.listLoaded = true;
@@ -945,6 +948,7 @@ function renderStashItems(subfolders, files, query) {
     const { folder } = splitKeyPath(f.key);
     const meta = getFileMeta(name);
     const encrypted = isEncryptedKey(f.key);
+    const published = !encrypted && isPublicAsset(f.key);
     const pinned = isPinned(f.key);
     const tags = getFileTags(f.key);
     const sizeStr = formatSize(Number(f.size) || 0);
@@ -954,6 +958,7 @@ function renderStashItems(subfolders, files, query) {
     const nameHtml = (pinned ? '<span class="file-badge-pin" title="Pinned">★</span>' : '')
       + highlightMatch(name, query)
       + (encrypted ? '<span class="file-badge-lock">AES</span>' : '')
+      + (published ? '<span class="file-badge-public" title="Public embed active">PUB</span>' : '')
       + tagsHtml;
     const isSelected = state.selectedKeys.has(f.key);
     const isBusy = state.busyKeys.has(f.key);
@@ -969,7 +974,7 @@ function renderStashItems(subfolders, files, query) {
         <button type="button" class="pin-btn${pinned ? ' pinned' : ''}" title="${pinned ? 'unpin' : 'pin'}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(name)}">
           <svg viewBox="0 0 24 24" fill="${pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
         </button>
-        ${!encrypted ? `<button type="button" class="share-btn" title="ghost link" aria-label="Share ${escapeHtml(name)}">
+        ${!encrypted ? `<button type="button" class="share-btn" title="share &amp; public embed" aria-label="Share ${escapeHtml(name)}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
         </button>` : ''}
         <button type="button" class="info-btn" title="details, tags & versions" aria-label="Info for ${escapeHtml(name)}">
@@ -1365,51 +1370,213 @@ let shareKey = null;
 let shareTtl = 3600;
 let shareCleanup = null;
 
+function buildPublicEmbedSnippet(asset) {
+  const filename = asset?.filename || '';
+  const ext = getFileExtension(filename);
+  const ct = String(asset?.content_type || '').toLowerCase();
+  const safeAlt = filename.replace(/"/g, '&quot;');
+
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif', 'heic'].includes(ext) || ct.startsWith('image/')) {
+    return {
+      label: 'html <img>',
+      code: `<img src="${asset.direct_url}" alt="${safeAlt}" loading="lazy">`,
+    };
+  }
+  if (['mp4', 'webm', 'mov', 'm4v', 'ogv', 'mkv'].includes(ext) || ct.startsWith('video/')) {
+    return {
+      label: 'html <video>',
+      code: `<video src="${asset.direct_url}" controls playsinline></video>`,
+    };
+  }
+  if (['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus'].includes(ext) || ct.startsWith('audio/')) {
+    return {
+      label: 'html <audio>',
+      code: `<audio src="${asset.direct_url}" controls></audio>`,
+    };
+  }
+  return {
+    label: 'html <iframe>',
+    code: `<iframe src="${asset.embed_url}" width="100%" height="600" frameborder="0" allowfullscreen></iframe>`,
+  };
+}
+
+function renderPublicEmbedPanel() {
+  const asset = shareKey ? getPublicAsset(shareKey) : null;
+  $('public-unpublished-box').classList.toggle('hidden', Boolean(asset));
+  $('public-published-box').classList.toggle('hidden', !asset);
+  if (!asset) return;
+
+  const snippet = buildPublicEmbedSnippet(asset);
+  $('public-direct-input').value = asset.direct_url || '';
+  $('public-embed-label').textContent = snippet.label;
+  $('public-embed-input').value = snippet.code;
+  $('public-viewer-input').value = asset.embed_url || '';
+  $('public-unpublish-btn').dataset.assetId = asset.id;
+}
+
+async function publishPublicAsset() {
+  if (!shareKey) return;
+  const btn = $('public-publish-btn');
+  btn.disabled = true;
+  btn.textContent = 'publishing…';
+  try {
+    const res = await api('/public/publish', {
+      method: 'POST',
+      body: JSON.stringify({ key: shareKey }),
+    });
+    const record = {
+      id: res.id,
+      key: res.key || shareKey,
+      filename: res.filename || displayName(shareKey),
+      content_type: res.content_type || 'application/octet-stream',
+      created_at: res.created_at || Math.floor(Date.now() / 1000),
+      direct_url: res.direct_url,
+      embed_url: res.embed_url,
+    };
+    state.meta.public_assets = [
+      record,
+      ...(state.meta.public_assets || []).filter((a) => a.id !== record.id && a.key !== record.key),
+    ];
+    updateSharesBadge();
+    renderPublicEmbedPanel();
+    applyFilter();
+    refreshPreviewPinState();
+    if (infoKey === shareKey) renderInfoModalContent();
+    await copyTextToClipboard(record.direct_url).catch(() => {});
+    showToast('public link live & copied 🌐', 'success');
+    playSound('success');
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast(err.message, 'error');
+    playSound('delete');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'make public';
+  }
+}
+
+async function unpublishPublicAsset(assetId, triggerBtn = null) {
+  if (!assetId) return;
+  const prevText = triggerBtn ? triggerBtn.textContent : '';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = '…';
+  }
+  try {
+    await api(`/public/${encodeURIComponent(assetId)}`, { method: 'DELETE' });
+    state.meta.public_assets = (state.meta.public_assets || []).filter((a) => a.id !== assetId);
+    updateSharesBadge();
+    renderPublicEmbedPanel();
+    renderActiveSharesList();
+    applyFilter();
+    refreshPreviewPinState();
+    if (infoKey) renderInfoModalContent();
+    showToast('public embed unpublished', 'success');
+    playSound('delete');
+  } catch (err) {
+    if (err.message !== 'Unauthorized') showToast(err.message, 'error');
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevText;
+    }
+  }
+}
+
 function switchShareTab(tab) {
-  const isNew = tab === 'new' && Boolean(shareKey);
-  $('share-tab-new').classList.toggle('active', isNew);
-  $('share-tab-active').classList.toggle('active', !isNew);
-  $('share-panel-new').classList.toggle('hidden', !isNew);
-  $('share-panel-active').classList.toggle('hidden', isNew);
-  if (!isNew) renderActiveSharesList();
+  const canFileTabs = Boolean(shareKey);
+  const canPublic = canFileTabs && !isEncryptedKey(shareKey);
+  let target = tab;
+  if (target === 'new' && !canFileTabs) target = 'active';
+  if (target === 'public' && !canPublic) target = canFileTabs ? 'new' : 'active';
+
+  $('share-tab-new').classList.toggle('active', target === 'new');
+  $('share-tab-public').classList.toggle('active', target === 'public');
+  $('share-tab-active').classList.toggle('active', target === 'active');
+
+  $('share-panel-new').classList.toggle('hidden', target !== 'new');
+  $('share-panel-public').classList.toggle('hidden', target !== 'public');
+  $('share-panel-active').classList.toggle('hidden', target !== 'active');
+
+  if (target === 'public') renderPublicEmbedPanel();
+  if (target === 'active') renderActiveSharesList();
 }
 
 function renderActiveSharesList() {
   const listEl = $('share-active-list');
   const shares = state.meta?.shares || [];
+  const pubAssets = state.meta?.public_assets || [];
   updateSharesBadge();
 
-  if (!shares.length) {
-    listEl.innerHTML = '<div class="empty-state" style="padding:32px 12px;"><div class="icon">🔗</div><p>no active ghost links</p><p class="hint">create one from any file</p></div>';
+  if (!shares.length && !pubAssets.length) {
+    listEl.innerHTML = '<div class="empty-state" style="padding:32px 12px;"><div class="icon">🔗</div><p>no active links or embeds</p><p class="hint">create a ghost link or public embed from any file</p></div>';
     return;
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
-  listEl.innerHTML = shares.map((s) => {
-    const remSec = Math.max(0, s.expires_at - nowSec);
-    const remLabel = remSec >= 86400
-      ? `${Math.ceil(remSec / 86400)}d left`
-      : remSec >= 3600
-        ? `${Math.ceil(remSec / 3600)}h left`
-        : `${Math.max(1, Math.ceil(remSec / 60))}m left`;
-    const flags = [
-      remLabel,
-      s.burn_after_read ? '🔥 burn' : `${s.downloads || 0} dl`,
-      s.has_password ? '🔑 pw' : '',
-    ].filter(Boolean).join(' · ');
+  let htmlOut = '';
 
-    return `
-      <div class="share-active-item" data-share-id="${escapeHtml(s.id)}">
-        <div class="share-active-meta">
-          <div class="share-active-name" title="${escapeHtml(s.filename)}">${escapeHtml(s.filename)}</div>
-          <div class="share-active-sub">${escapeHtml(flags)}</div>
-        </div>
-        <div class="share-active-btns">
-          <button type="button" class="btn-ghost bulk-btn share-item-copy cursor-magnetic" data-url="${escapeHtml(s.url)}">copy</button>
-          <button type="button" class="btn-danger bulk-btn share-item-revoke cursor-magnetic" data-id="${escapeHtml(s.id)}">revoke</button>
-        </div>
-      </div>`;
-  }).join('');
+  if (pubAssets.length) {
+    htmlOut += '<div class="share-section-head">🌐 public embeds</div>';
+    htmlOut += pubAssets.map((a) => {
+      const snippet = buildPublicEmbedSnippet(a);
+      return `
+        <div class="share-active-item" data-public-id="${escapeHtml(a.id)}">
+          <div class="share-active-meta">
+            <div class="share-active-name" title="${escapeHtml(a.filename)}">${escapeHtml(a.filename)}</div>
+            <div class="share-active-sub">permanent · ${escapeHtml(relativeTime(a.created_at))}</div>
+          </div>
+          <div class="share-active-btns">
+            <button type="button" class="btn-ghost bulk-btn pub-item-copy cursor-magnetic" data-copy="${escapeHtml(a.direct_url)}" data-label="direct url copied">url</button>
+            <button type="button" class="btn-ghost bulk-btn pub-item-copy cursor-magnetic" data-copy="${escapeHtml(snippet.code)}" data-label="embed code copied">embed</button>
+            <button type="button" class="btn-danger bulk-btn pub-item-revoke cursor-magnetic" data-id="${escapeHtml(a.id)}">unpublish</button>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  if (shares.length) {
+    htmlOut += '<div class="share-section-head">👻 ghost links</div>';
+    const nowSec = Math.floor(Date.now() / 1000);
+    htmlOut += shares.map((s) => {
+      const remSec = Math.max(0, s.expires_at - nowSec);
+      const remLabel = remSec >= 86400
+        ? `${Math.ceil(remSec / 86400)}d left`
+        : remSec >= 3600
+          ? `${Math.ceil(remSec / 3600)}h left`
+          : `${Math.max(1, Math.ceil(remSec / 60))}m left`;
+      const flags = [
+        remLabel,
+        s.burn_after_read ? '🔥 burn' : `${s.downloads || 0} dl`,
+        s.has_password ? '🔑 pw' : '',
+      ].filter(Boolean).join(' · ');
+
+      return `
+        <div class="share-active-item" data-share-id="${escapeHtml(s.id)}">
+          <div class="share-active-meta">
+            <div class="share-active-name" title="${escapeHtml(s.filename)}">${escapeHtml(s.filename)}</div>
+            <div class="share-active-sub">${escapeHtml(flags)}</div>
+          </div>
+          <div class="share-active-btns">
+            <button type="button" class="btn-ghost bulk-btn share-item-copy cursor-magnetic" data-url="${escapeHtml(s.url)}">copy</button>
+            <button type="button" class="btn-danger bulk-btn share-item-revoke cursor-magnetic" data-id="${escapeHtml(s.id)}">revoke</button>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  listEl.innerHTML = htmlOut;
+
+  listEl.querySelectorAll('.pub-item-copy').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await copyTextToClipboard(btn.dataset.copy || '').catch(() => {});
+      showToast(btn.dataset.label || 'copied', 'success');
+      playSound('pop');
+    });
+  });
+
+  listEl.querySelectorAll('.pub-item-revoke').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      unpublishPublicAsset(btn.dataset.id, btn);
+    });
+  });
 
   listEl.querySelectorAll('.share-item-copy').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -1444,9 +1611,12 @@ function openShareModal(key = null, defaultTab = 'new') {
   shareKey = key;
   shareTtl = 3600;
   const modal = $('share-modal');
+  const canPublic = Boolean(key) && !isEncryptedKey(key);
   state.lastFocused = document.activeElement;
   $('share-tab-new').classList.toggle('hidden', !key);
+  $('share-tab-public').classList.toggle('hidden', !canPublic);
   $('share-filename').textContent = key ? displayName(key) : '';
+  $('public-filename').textContent = key ? displayName(key) : '';
   $('share-burn-toggle').checked = false;
   $('share-password-input').value = '';
   $('share-result-wrap').classList.add('hidden');
@@ -1457,12 +1627,16 @@ function openShareModal(key = null, defaultTab = 'new') {
   });
 
   updateSharesBadge();
-  switchShareTab(key && defaultTab === 'new' ? 'new' : 'active');
+  const initialTab = key ? defaultTab : 'active';
+  switchShareTab(initialTab);
   modal.classList.remove('hidden');
   shareCleanup = trapFocus(modal);
   setTimeout(() => {
-    if (key && defaultTab === 'new') $('share-generate-btn').focus();
-    else $('share-close-active').focus();
+    if (initialTab === 'new' && key) $('share-generate-btn').focus();
+    else if (initialTab === 'public' && canPublic) {
+      const focusEl = getPublicAsset(key) ? $('public-copy-direct') : $('public-publish-btn');
+      focusEl.focus();
+    } else $('share-close-active').focus();
   }, 60);
 }
 
@@ -1753,7 +1927,7 @@ function renderInfoModalContent() {
     <div class="info-kv"><span class="info-kv-label">folder</span><span class="info-kv-val" title="${escapeHtml(folder || 'root')}">${escapeHtml(folder || 'stash / (root)')}</span></div>
     <div class="info-kv"><span class="info-kv-label">size</span><span class="info-kv-val">${formatSize(Number(file.size) || 0)}</span></div>
     <div class="info-kv"><span class="info-kv-label">modified</span><span class="info-kv-val">${escapeHtml(formatFullDate(file.last_modified))}</span></div>
-    <div class="info-kv"><span class="info-kv-label">security</span><span class="info-kv-val">${encrypted ? '🔒 AES-256 encrypted' : 'standard storage'}</span></div>
+    <div class="info-kv"><span class="info-kv-label">visibility</span><span class="info-kv-val">${encrypted ? '🔒 AES-256 encrypted' : (isPublicAsset(infoKey) ? '🌐 public embed active' : 'private storage')}</span></div>
   `;
 
   $('info-pin-btn').textContent = pinned ? '★ unpin' : '☆ pin file';
@@ -1870,11 +2044,18 @@ function openFileSheet(key) {
   ];
 
   if (!encrypted) {
-    actions.push({
-      label: 'create ghost link',
-      svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
-      run: () => openShareModal(key, 'new'),
-    });
+    actions.push(
+      {
+        label: 'create ghost link',
+        svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
+        run: () => openShareModal(key, 'new'),
+      },
+      {
+        label: isPublicAsset(key) ? 'manage public embed' : 'public embed / direct url',
+        svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+        run: () => openShareModal(key, 'public'),
+      },
+    );
   }
 
   actions.push(
@@ -1978,7 +2159,7 @@ const CP_COMMANDS = [
   { id: 'new-note', icon: '📝', label: 'New Note / Snippet', hint: 'quick text', run: () => { toggleCommandPalette(); openNoteModal(); } },
   { id: 'encrypt-toggle', icon: '🔒', label: 'Toggle Upload Encryption', hint: 'AES-256', run: () => { setUploadEncrypt(!isUploadEncryptEnabled()); showToast(isUploadEncryptEnabled() ? 'upload encryption ON 🔒' : 'upload encryption OFF', 'info'); toggleCommandPalette(); } },
   { id: 'storage', icon: '📊', label: 'Storage & Activity', hint: '10 GB quota', run: () => { toggleCommandPalette(); openStorageModal('overview'); } },
-  { id: 'shares', icon: '🔗', label: 'Active Ghost Links', hint: 'manage / revoke', run: () => { toggleCommandPalette(); openShareModal(null, 'active'); } },
+  { id: 'shares', icon: '🔗', label: 'Active Links & Embeds', hint: 'ghost links / public', run: () => { toggleCommandPalette(); openShareModal(null, 'active'); } },
   { id: 'grid', icon: '🔲', label: 'Toggle Grid / List View', hint: 'layout', run: () => { toggleCommandPalette(); toggleViewMode(); } },
   { id: 'trash', icon: '🗑️', label: 'Toggle Trash Bin', hint: '7-day retention', run: () => { toggleCommandPalette(); toggleTrashMode(); } },
   { id: 'search', icon: '🔎', label: 'Search Files', hint: 'jump to search', run: () => { toggleCommandPalette(); focusStashSearch(); } },
@@ -2581,10 +2762,39 @@ $('note-save').addEventListener('click', saveNoteModal);
 
 $('share-close').addEventListener('click', closeShareModal);
 $('share-close-active').addEventListener('click', closeShareModal);
+$('public-close-btn').addEventListener('click', closeShareModal);
+$('public-close-unpub').addEventListener('click', closeShareModal);
 $('share-tab-new').addEventListener('click', () => switchShareTab('new'));
+$('share-tab-public').addEventListener('click', () => switchShareTab('public'));
 $('share-tab-active').addEventListener('click', () => switchShareTab('active'));
 $('share-modal').querySelector('[data-close-share]').addEventListener('click', closeShareModal);
 $('share-generate-btn').addEventListener('click', generateShareLink);
+$('public-publish-btn').addEventListener('click', publishPublicAsset);
+$('public-unpublish-btn').addEventListener('click', () => {
+  const id = $('public-unpublish-btn').dataset.assetId;
+  if (id) unpublishPublicAsset(id, $('public-unpublish-btn'));
+});
+$('public-copy-direct').addEventListener('click', async () => {
+  const val = $('public-direct-input').value;
+  if (!val) return;
+  await copyTextToClipboard(val).catch(() => {});
+  showToast('direct url copied', 'success');
+  playSound('pop');
+});
+$('public-copy-embed').addEventListener('click', async () => {
+  const val = $('public-embed-input').value;
+  if (!val) return;
+  await copyTextToClipboard(val).catch(() => {});
+  showToast('embed code copied', 'success');
+  playSound('pop');
+});
+$('public-copy-viewer').addEventListener('click', async () => {
+  const val = $('public-viewer-input').value;
+  if (!val) return;
+  await copyTextToClipboard(val).catch(() => {});
+  showToast('viewer url copied', 'success');
+  playSound('pop');
+});
 $('share-copy-btn').addEventListener('click', async () => {
   const val = $('share-url-input').value;
   if (!val) return;
