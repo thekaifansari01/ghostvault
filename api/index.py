@@ -270,7 +270,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 "default-src 'self'; "
                 "img-src 'self' https: data: blob:; "
                 "media-src 'self' https: data: blob:; "
-                "style-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                "font-src 'self' https://fonts.gstatic.com; "
                 "frame-src 'self' https: data: blob:; "
                 "frame-ancestors *; "
                 "object-src 'none'; "
@@ -755,17 +756,20 @@ def head_object_or_404(key: str):
         raise HTTPException(status_code=503, detail="Storage service unreachable")
 
 
-def object_exists(key: str) -> bool:
+def get_object_head_or_none(key: str) -> Optional[dict]:
     try:
-        s3.head_object(Bucket=B2_BUCKET_NAME, Key=key)
-        return True
+        return s3.head_object(Bucket=B2_BUCKET_NAME, Key=key)
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
         if code in ("404", "NoSuchKey", "NotFound"):
-            return False
+            return None
         raise HTTPException(status_code=503, detail="Storage service error")
     except BotoCoreError:
         raise HTTPException(status_code=503, detail="Storage service unreachable")
+
+
+def object_exists(key: str) -> bool:
+    return get_object_head_or_none(key) is not None
 
 
 def folder_has_display_name(folder: str, target_name: str, exclude_key: str = "") -> bool:
@@ -949,6 +953,54 @@ def add_folder_ancestors(folder_set: set, folder_path: str):
         folder_set.add("/".join(acc))
 
 
+def format_bytes_human(size: Optional[int]) -> str:
+    if size is None or size < 0:
+        return ""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    if size < 1024 * 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    return f"{size / (1024 * 1024 * 1024):.2f} GB"
+
+
+def format_time_remaining(expires_at: Optional[int]) -> str:
+    if not expires_at:
+        return ""
+    rem = int(expires_at) - int(time.time())
+    if rem <= 0:
+        return ""
+    if rem >= 86400:
+        days = max(1, (rem + 86399) // 86400)
+        return f"{days}d left"
+    if rem >= 3600:
+        hours = max(1, (rem + 3599) // 3600)
+        return f"{hours}h left"
+    mins = max(1, (rem + 59) // 60)
+    return f"{mins}m left"
+
+
+def get_file_visual(filename: str) -> Tuple[str, str, str]:
+    ext = extract_extension(filename or "")
+    label = ext.upper()[:8] if ext else "FILE"
+    if ext in MEDIA_IMAGE_EXTENSIONS or ext == "svg":
+        return "🖼️", "ico-pink", label
+    if ext in MEDIA_VIDEO_EXTENSIONS:
+        return "🎬", "ico-violet", label
+    if ext in MEDIA_AUDIO_EXTENSIONS:
+        return "🎵", "ico-cyan", label
+    if ext == "pdf":
+        return "📕", "ico-rose", label
+    if ext in OFFICE_EMBED_EXTENSIONS:
+        return "📊", "ico-blue", label
+    if ext in ARCHIVE_PREVIEW_EXTENSIONS or ext in {"rar", "7z", "tar", "gz"}:
+        return "📦", "ico-amber", label
+    if ext in TEXT_EXTENSIONS:
+        return "💻", "ico-emerald", label
+    return "📄", "ico-neutral", label
+
+
 def render_share_page(
     title: str,
     heading: str,
@@ -960,60 +1012,150 @@ def render_share_page(
     badge_text: str = "",
     download_url: Optional[str] = None,
     auto_download: bool = False,
+    filename: str = "",
+    file_size: Optional[int] = None,
+    expires_at: Optional[int] = None,
+    tone: str = "default",
 ) -> str:
     safe_title = html.escape(title)
     safe_heading = html.escape(heading)
     safe_message = html.escape(message)
     safe_error = html.escape(error_text)
     safe_badge = html.escape(badge_text)
-    badge_html = f'<div class="badge">{safe_badge}</div>' if safe_badge else ""
-    error_html = f'<div class="err">{safe_error}</div>' if safe_error else ""
+
+    tone_map = {
+        "burn": "badge-burn",
+        "lock": "badge-lock",
+        "success": "badge-success",
+        "danger": "badge-danger",
+        "info": "badge-info",
+    }
+    badge_cls = tone_map.get(tone, "badge-info")
+    badge_html = f'<div class="badge {badge_cls}">{safe_badge}</div>' if safe_badge else ""
+    error_html = f'<div class="err" role="alert">{safe_error}</div>' if safe_error else ""
     refresh_html = ""
     action_html = ""
+    file_tile_html = ""
+
+    if filename:
+        icon, ico_cls, ext_label = get_file_visual(filename)
+        meta_parts = [ext_label]
+        size_str = format_bytes_human(file_size)
+        if size_str:
+            meta_parts.append(size_str)
+        rem_str = format_time_remaining(expires_at)
+        if rem_str:
+            meta_parts.append(rem_str)
+        meta_html = '<span class="dot"></span>'.join(
+            f"<span>{html.escape(p)}</span>" for p in meta_parts
+        )
+        file_tile_html = (
+            '<div class="file-tile">'
+            f'<div class="file-ico {ico_cls}">{icon}</div>'
+            '<div class="file-meta-col">'
+            f'<div class="file-title" title="{html.escape(filename, quote=True)}">{html.escape(filename)}</div>'
+            f'<div class="file-sub">{meta_html}</div>'
+            "</div>"
+            "</div>"
+        )
+    elif tone == "danger":
+        file_tile_html = '<div class="state-ico state-danger">✕</div>'
 
     if download_url:
         safe_url = html.escape(download_url, quote=True)
         if auto_download:
             refresh_html = f'<meta http-equiv="refresh" content="0; url={safe_url}">'
         action_html = (
-            f'<a class="btn-link" href="{safe_url}" rel="noopener">{html.escape(button_label)}</a>'
+            f'<a class="cta" href="{safe_url}" rel="noopener">'
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">'
+            '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>'
+            '<path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>'
+            f'<span>{html.escape(button_label)}</span></a>'
         )
     elif form_action:
         pw_html = (
-            '<input type="password" name="password" placeholder="enter link password" required autofocus autocomplete="off">'
+            '<div class="field">'
+            '<label for="pw">link password</label>'
+            '<input id="pw" type="password" name="password" placeholder="enter passphrase..." required autofocus autocomplete="off">'
+            "</div>"
             if require_password
             else ""
         )
         action_html = (
             f'<form method="POST" action="{html.escape(form_action, quote=True)}">'
             f"{pw_html}"
-            f'<button type="submit">{html.escape(button_label)}</button>'
-            "</form>"
+            f'<button class="cta" type="submit"><span>{html.escape(button_label)}</span>'
+            '<svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M5 12h14M12 5l7 7-7 7"/></svg>'
+            "</button></form>"
         )
+
+    heading_html = f"<h1>{safe_heading}</h1>" if not filename else ""
 
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+        "<meta name='theme-color' content='#050509'>"
         f"{refresh_html}"
         f"<title>{safe_title} · GhostVault</title>"
+        "<link rel='icon' type='image/png' href='/assets/favicon.png'>"
+        "<link rel='preconnect' href='https://fonts.googleapis.com'>"
+        "<link rel='preconnect' href='https://fonts.gstatic.com' crossorigin>"
+        "<link href='https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap' rel='stylesheet'>"
         "<style>"
-        "*{box-sizing:border-box;margin:0;padding:0}"
-        "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#050509;color:#f5f5fa;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background-image:radial-gradient(ellipse 60% 45% at 20% 10%,rgba(168,85,247,.18),transparent 65%),radial-gradient(ellipse 50% 45% at 85% 90%,rgba(34,211,238,.14),transparent 65%)}"
-        ".card{width:100%;max-width:420px;background:rgba(20,20,32,.85);border:1px solid rgba(255,255,255,.09);border-radius:22px;padding:34px 28px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.55)}"
-        ".brand{font-size:13px;letter-spacing:1.4px;text-transform:lowercase;color:#a855f7;margin-bottom:14px;font-weight:600}"
-        ".badge{display:inline-block;padding:5px 12px;border-radius:999px;font-size:11.5px;background:rgba(255,77,109,.14);border:1px solid rgba(255,77,109,.35);color:#fda4af;margin-bottom:14px}"
-        "h1{font-size:20px;font-weight:700;margin-bottom:10px;word-break:break-word}"
-        "p{font-size:13.5px;color:#9a9ab0;line-height:1.6;margin-bottom:20px;word-break:break-word}"
-        "form{display:flex;flex-direction:column;gap:12px}"
-        "input{width:100%;padding:14px 15px;background:rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.12);border-radius:10px;color:#f5f5fa;font-size:15px;outline:none}"
-        "input:focus{border-color:#a855f7;box-shadow:0 0 0 3px rgba(168,85,247,.18)}"
-        "button,.btn-link{display:block;width:100%;padding:14px 18px;border:none;border-radius:10px;background:linear-gradient(135deg,#a855f7,#ec4899 50%,#22d3ee);color:#fff;font-size:14.5px;font-weight:600;cursor:pointer;text-decoration:none;text-align:center}"
-        "button:hover,.btn-link:hover{opacity:.93}"
-        ".err{margin-top:12px;color:#ff4d6d;font-size:13px}"
-        "</style></head><body><div class='card'>"
-        "<div class='brand'>ghostvault · ghost link</div>"
-        f"{badge_html}<h1>{safe_heading}</h1><p>{safe_message}</p>{action_html}{error_html}"
-        "</div></body></html>"
+        "*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}"
+        "html,body{height:100%}"
+        "body{font-family:'Space Grotesk',-apple-system,BlinkMacSystemFont,sans-serif;background:#050509;color:#f5f5fa;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;overflow-x:hidden;-webkit-font-smoothing:antialiased;position:relative}"
+        ".bg-grid{position:fixed;inset:0;z-index:-2;pointer-events:none;background-image:linear-gradient(rgba(255,255,255,.024) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.024) 1px,transparent 1px);background-size:52px 52px;mask-image:radial-gradient(ellipse 75% 65% at 50% 45%,#000 35%,transparent 100%);-webkit-mask-image:radial-gradient(ellipse 75% 65% at 50% 45%,#000 35%,transparent 100%)}"
+        ".bg-aura{position:fixed;inset:0;z-index:-3;pointer-events:none;background:radial-gradient(ellipse 55% 40% at 15% 10%,rgba(168,85,247,.16),transparent 62%),radial-gradient(ellipse 50% 42% at 85% 90%,rgba(34,211,238,.12),transparent 62%)}"
+        ".shell{width:100%;max-width:440px;display:flex;flex-direction:column;align-items:center;gap:16px;animation:fadeUp .42s cubic-bezier(.22,1,.36,1) both}"
+        "@keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}"
+        ".card{width:100%;background:rgba(16,16,26,.78);backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);border:1px solid rgba(255,255,255,.08);border-radius:22px;padding:30px 26px 26px;position:relative;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.48)}"
+        ".card::before{content:'';position:absolute;top:0;left:20px;right:20px;height:1px;background:linear-gradient(90deg,transparent,rgba(168,85,247,.6),rgba(34,211,238,.45),transparent)}"
+        ".top-brand{display:flex;align-items:center;justify-content:center;gap:9px;margin-bottom:20px}"
+        ".top-brand img{width:24px;height:24px;object-fit:contain}"
+        ".top-brand span{font-size:14.5px;font-weight:700;letter-spacing:-.4px;background:linear-gradient(135deg,#c084fc,#ec4899 52%,#67e8f9);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}"
+        ".badge-row{display:flex;justify-content:center;margin-bottom:16px}"
+        ".badge{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;font-size:11px;font-family:'JetBrains Mono',monospace;letter-spacing:.2px;border:1px solid transparent}"
+        ".badge-burn{background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.32);color:#fde68a}"
+        ".badge-lock{background:rgba(168,85,247,.14);border-color:rgba(168,85,247,.34);color:#e9d5ff}"
+        ".badge-success{background:rgba(34,211,170,.12);border-color:rgba(34,211,170,.34);color:#5eead4}"
+        ".badge-danger{background:rgba(255,77,109,.12);border-color:rgba(255,77,109,.32);color:#fda4af}"
+        ".badge-info{background:rgba(34,211,238,.12);border-color:rgba(34,211,238,.3);color:#a5f3fc}"
+        ".file-tile{display:flex;align-items:center;gap:14px;padding:14px;border-radius:14px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07);margin-bottom:16px;text-align:left}"
+        ".file-ico{width:46px;height:46px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:22px;flex-shrink:0}"
+        ".ico-pink{background:rgba(236,72,153,.16)}.ico-violet{background:rgba(168,85,247,.16)}.ico-cyan{background:rgba(34,211,238,.16)}.ico-rose{background:rgba(239,68,68,.16)}.ico-blue{background:rgba(59,130,246,.16)}.ico-amber{background:rgba(251,191,36,.16)}.ico-emerald{background:rgba(34,211,170,.16)}.ico-neutral{background:rgba(255,255,255,.07)}"
+        ".file-meta-col{min-width:0;flex:1}"
+        ".file-title{font-size:15px;font-weight:600;color:#f5f5fa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:4px}"
+        ".file-sub{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11px;font-family:'JetBrains Mono',monospace;color:#9a9ab4}"
+        ".dot{width:3px;height:3px;border-radius:50%;background:#6b6b84}"
+        ".state-ico{width:52px;height:52px;border-radius:16px;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700}"
+        ".state-danger{background:rgba(255,77,109,.12);border:1px solid rgba(255,77,109,.3);color:#fda4af}"
+        "h1{font-size:19px;font-weight:700;letter-spacing:-.4px;text-align:center;margin-bottom:8px;word-break:break-word}"
+        ".msg{font-size:13.5px;color:#9a9ab4;line-height:1.6;text-align:center;margin-bottom:20px;word-break:break-word}"
+        "form{display:flex;flex-direction:column;gap:14px}"
+        ".field{text-align:left}"
+        ".field label{display:block;font-size:11px;font-family:'JetBrains Mono',monospace;color:#8e8ea8;letter-spacing:.8px;margin-bottom:7px}"
+        "input{width:100%;padding:13px 15px;background:rgba(0,0,0,.44);border:1px solid rgba(255,255,255,.1);border-radius:11px;color:#f5f5fa;font-size:15px;font-family:inherit;outline:none;transition:border-color .2s,background .2s}"
+        "input:focus{border-color:#a855f7;background:rgba(0,0,0,.62)}"
+        "input::placeholder{color:#666680}"
+        ".cta{width:100%;padding:14px 18px;border:none;border-radius:11px;background:linear-gradient(135deg,#a855f7 0%,#ec4899 52%,#22d3ee 100%);color:#fff;font-size:14.5px;font-weight:600;font-family:inherit;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;position:relative;overflow:hidden;transition:transform .2s,opacity .2s}"
+        ".cta::after{content:'';position:absolute;inset:0;background:linear-gradient(110deg,transparent 30%,rgba(255,255,255,.18) 50%,transparent 70%);transform:translateX(-100%);transition:transform .6s}"
+        ".cta:hover::after{transform:translateX(100%)}"
+        ".cta:hover{transform:translateY(-1px)}"
+        ".cta:active{transform:scale(.985)}"
+        ".cta .arrow{transition:transform .2s}"
+        ".cta:hover .arrow{transform:translateX(3px)}"
+        ".err{margin-top:14px;padding:10px 12px;border-radius:10px;background:rgba(255,77,109,.1);border:1px solid rgba(255,77,109,.28);color:#fda4af;font-size:12.5px;text-align:center}"
+        ".foot{font-size:11.5px;font-family:'JetBrains Mono',monospace;color:#62627a;letter-spacing:.3px}"
+        "@media (max-width:480px){body{padding:16px}.card{padding:24px 18px 20px;border-radius:18px}.file-tile{padding:12px}.file-ico{width:40px;height:40px;font-size:19px}}"
+        "</style></head><body>"
+        "<div class='bg-aura'></div><div class='bg-grid'></div>"
+        "<main class='shell'><section class='card'>"
+        "<div class='top-brand'><img src='/assets/favicon.png' alt=''><span>GhostVault</span></div>"
+        f"{f'<div class=\"badge-row\">{badge_html}</div>' if badge_html else ''}"
+        f"{file_tile_html}{heading_html}<p class='msg'>{safe_message}</p>{action_html}{error_html}"
+        "</section><div class='foot'>private transfer · zero traces</div></main>"
+        "</body></html>"
     )
 
 
@@ -2357,8 +2499,9 @@ def create_share_link(req: ShareRequest, request: Request, user: str = Depends(v
     if req.expires_in not in SHARE_TTL_OPTIONS:
         raise HTTPException(status_code=400, detail="Invalid expiry duration")
 
-    head_object_or_404(req.key)
+    head = head_object_or_404(req.key)
     disp_name = extract_display_name(req.key)
+    file_size = int(head.get("ContentLength", 0))
     raw_password = (req.password or "").strip()
     if raw_password and len(raw_password) > 100:
         raise HTTPException(status_code=400, detail="Link password too long")
@@ -2376,6 +2519,7 @@ def create_share_link(req: ShareRequest, request: Request, user: str = Depends(v
     meta["shares"][share_id] = {
         "key": req.key,
         "filename": disp_name,
+        "size": file_size,
         "created_at": now,
         "expires_at": expires_at,
         "burn_after_read": bool(req.burn_after_read),
@@ -2462,7 +2606,13 @@ def access_share_get(share_id: str, request: Request):
 
     if not SHARE_ID_RE.fullmatch(share_id or ""):
         return HTMLResponse(
-            render_share_page("Link Not Found", "link unavailable", "This Ghost Link is invalid or has already expired."),
+            render_share_page(
+                "Link Not Found",
+                "link unavailable",
+                "This Ghost Link is invalid or has already expired.",
+                badge_text="404 · not found",
+                tone="danger",
+            ),
             status_code=404,
             headers=NO_STORE_HEADERS,
         )
@@ -2478,13 +2628,21 @@ def access_share_get(share_id: str, request: Request):
             except HTTPException:
                 pass
         return HTMLResponse(
-            render_share_page("Link Expired", "ghost link expired", "This link has expired, was revoked, or has already been burned."),
+            render_share_page(
+                "Link Expired",
+                "ghost link expired",
+                "This link has expired, was revoked, or has already been burned.",
+                badge_text="link expired",
+                tone="danger",
+            ),
             status_code=410,
             headers=NO_STORE_HEADERS,
         )
 
     key = item.get("key", "")
     filename = item.get("filename") or extract_display_name(key)
+    file_size = item.get("size")
+    expires_at = item.get("expires_at")
     has_pw = bool(item.get("has_password"))
     burn = bool(item.get("burn_after_read"))
 
@@ -2495,7 +2653,11 @@ def access_share_get(share_id: str, request: Request):
                 title=filename,
                 heading=filename,
                 message="Open this Ghost Link in your browser to download the file.",
-                badge_text="ghostvault · secure share",
+                badge_text="secure ghost link",
+                filename=filename,
+                file_size=file_size,
+                expires_at=expires_at,
+                tone="info",
             ),
             status_code=200,
             headers=NO_STORE_HEADERS,
@@ -2504,9 +2666,9 @@ def access_share_get(share_id: str, request: Request):
     if has_pw or burn:
         badge = "one-time link · burns after download" if burn else "password protected"
         msg = (
-            f'Enter the password to download "{filename}".'
+            "Enter the passphrase below to unlock and start your download."
             if has_pw
-            else f'Click below to download "{filename}". This link self-destructs right after.'
+            else "Click below to download. This link self-destructs immediately after."
         )
         return HTMLResponse(
             render_share_page(
@@ -2517,6 +2679,10 @@ def access_share_get(share_id: str, request: Request):
                 require_password=has_pw,
                 button_label="unlock & download" if has_pw else "download now",
                 badge_text=badge,
+                filename=filename,
+                file_size=file_size,
+                expires_at=expires_at,
+                tone="burn" if burn else "lock",
             ),
             status_code=200,
             headers=NO_STORE_HEADERS,
@@ -2529,7 +2695,13 @@ def access_share_get(share_id: str, request: Request):
         except HTTPException:
             pass
         return HTMLResponse(
-            render_share_page("File Removed", "file no longer available", "The file behind this link was removed by the owner."),
+            render_share_page(
+                "File Removed",
+                "file no longer available",
+                "The file behind this link was removed by the owner.",
+                badge_text="removed",
+                tone="danger",
+            ),
             status_code=410,
             headers=NO_STORE_HEADERS,
         )
@@ -2550,7 +2722,13 @@ async def access_share_post(share_id: str, request: Request):
 
     if not SHARE_ID_RE.fullmatch(share_id or ""):
         return HTMLResponse(
-            render_share_page("Link Not Found", "link unavailable", "This Ghost Link is invalid or has already expired."),
+            render_share_page(
+                "Link Not Found",
+                "link unavailable",
+                "This Ghost Link is invalid or has already expired.",
+                badge_text="404 · not found",
+                tone="danger",
+            ),
             status_code=404,
             headers=NO_STORE_HEADERS,
         )
@@ -2570,13 +2748,21 @@ async def access_share_post(share_id: str, request: Request):
             except HTTPException:
                 pass
         return HTMLResponse(
-            render_share_page("Link Expired", "ghost link expired", "This link has expired, was revoked, or has already been burned."),
+            render_share_page(
+                "Link Expired",
+                "ghost link expired",
+                "This link has expired, was revoked, or has already been burned.",
+                badge_text="link expired",
+                tone="danger",
+            ),
             status_code=410,
             headers=NO_STORE_HEADERS,
         )
 
     key = item.get("key", "")
     filename = item.get("filename") or extract_display_name(key)
+    file_size = item.get("size")
+    expires_at = item.get("expires_at")
     has_pw = bool(item.get("has_password"))
     burn = bool(item.get("burn_after_read"))
 
@@ -2589,7 +2775,13 @@ async def access_share_post(share_id: str, request: Request):
             except HTTPException:
                 pass
             return HTMLResponse(
-                render_share_page("Link Locked", "ghost link locked", "This link was disabled after too many incorrect password attempts."),
+                render_share_page(
+                    "Link Locked",
+                    "ghost link locked",
+                    "This link was disabled after too many incorrect password attempts.",
+                    badge_text="locked",
+                    tone="danger",
+                ),
                 status_code=410,
                 headers=NO_STORE_HEADERS,
             )
@@ -2610,7 +2802,13 @@ async def access_share_post(share_id: str, request: Request):
                 except HTTPException:
                     pass
                 return HTMLResponse(
-                    render_share_page("Link Locked", "ghost link locked", "This link was disabled after too many incorrect password attempts."),
+                    render_share_page(
+                        "Link Locked",
+                        "ghost link locked",
+                        "This link was disabled after too many incorrect password attempts.",
+                        badge_text="locked",
+                        tone="danger",
+                    ),
                     status_code=410,
                     headers=NO_STORE_HEADERS,
                 )
@@ -2625,29 +2823,41 @@ async def access_share_post(share_id: str, request: Request):
                 render_share_page(
                     title=filename,
                     heading=filename,
-                    message=f'Enter the password to download "{filename}".',
+                    message="Enter the passphrase below to unlock and start your download.",
                     form_action=f"/s/{share_id}",
                     require_password=True,
                     button_label="unlock & download",
                     error_text=f"Incorrect password ({remaining} attempts left).",
                     badge_text=badge,
+                    filename=filename,
+                    file_size=file_size,
+                    expires_at=expires_at,
+                    tone="burn" if burn else "lock",
                 ),
                 status_code=401,
                 headers=NO_STORE_HEADERS,
             )
 
-    if not object_exists(key):
+    head = get_object_head_or_none(key)
+    if not head:
         meta["shares"].pop(share_id, None)
         try:
             save_meta_state(meta)
         except HTTPException:
             pass
         return HTMLResponse(
-            render_share_page("File Removed", "file no longer available", "The file behind this link was removed by the owner."),
+            render_share_page(
+                "File Removed",
+                "file no longer available",
+                "The file behind this link was removed by the owner.",
+                badge_text="removed",
+                tone="danger",
+            ),
             status_code=410,
             headers=NO_STORE_HEADERS,
         )
 
+    live_size = int(head.get("ContentLength", 0))
     url = build_share_download_url(key, filename)
     if burn:
         meta["shares"].pop(share_id, None)
@@ -2660,9 +2870,9 @@ async def access_share_post(share_id: str, request: Request):
         pass
 
     msg = (
-        "Your download is starting automatically. This Ghost Link has been burned, and the download button below stays valid for 5 minutes."
+        "Your download is starting automatically. This link has been burned, and the fallback button below stays valid for 5 minutes."
         if burn
-        else "Your download is starting automatically. If it did not begin, click the button below within 5 minutes."
+        else "Your download is starting automatically. If it did not begin, use the button below within 5 minutes."
     )
     return HTMLResponse(
         render_share_page(
@@ -2673,87 +2883,174 @@ async def access_share_post(share_id: str, request: Request):
             badge_text="link burned · download ready" if burn else "download ready",
             download_url=url,
             auto_download=True,
+            filename=filename,
+            file_size=live_size,
+            expires_at=None,
+            tone="success",
         ),
         status_code=200,
         headers=NO_STORE_HEADERS,
     )
 
 
-def render_embed_page(filename: str, content_type: str, direct_url: str, not_found: bool = False) -> str:
-    safe_name = html.escape(filename or "GhostVault Asset")
+def render_embed_page(
+    filename: str,
+    content_type: str,
+    direct_url: str,
+    not_found: bool = False,
+    file_size: Optional[int] = None,
+    text_preview: Optional[str] = None,
+    text_truncated: bool = False,
+) -> str:
+    safe_name = html.escape(filename or "Asset")
     safe_url = html.escape(direct_url or "", quote=True)
+    font_links = (
+        "<link rel='preconnect' href='https://fonts.googleapis.com'>"
+        "<link rel='preconnect' href='https://fonts.gstatic.com' crossorigin>"
+        "<link href='https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap' rel='stylesheet'>"
+    )
 
     if not_found:
         return (
             "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Unavailable · GhostVault</title>"
-            "<style>*{box-sizing:border-box;margin:0;padding:0}"
-            "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#050509;color:#f5f5fa;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}"
-            ".card{max-width:380px;width:100%;background:rgba(20,20,32,.9);border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:28px 24px;text-align:center}"
-            "h1{font-size:17px;margin-bottom:8px}p{font-size:13px;color:#9a9ab0;line-height:1.5}</style>"
-            "</head><body><div class='card'><h1>asset unavailable</h1>"
-            "<p>this public link was unpublished or the file was removed.</p></div></body></html>"
+            "<title>Unavailable</title>"
+            f"{font_links}"
+            "<style>"
+            "*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}"
+            "body{font-family:'Space Grotesk',-apple-system,BlinkMacSystemFont,sans-serif;background:#050509;color:#f5f5fa;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:20px;background-image:radial-gradient(ellipse 60% 45% at 50% 0%,rgba(168,85,247,.12),transparent 65%)}"
+            ".card{max-width:380px;width:100%;background:rgba(16,16,26,.82);backdrop-filter:blur(22px);border:1px solid rgba(255,255,255,.08);border-radius:20px;padding:30px 24px;text-align:center;position:relative;overflow:hidden}"
+            ".card::before{content:'';position:absolute;top:0;left:24px;right:24px;height:1px;background:linear-gradient(90deg,transparent,rgba(255,77,109,.55),transparent)}"
+            ".ico{width:46px;height:46px;border-radius:14px;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;background:rgba(255,77,109,.12);border:1px solid rgba(255,77,109,.28);color:#fda4af;font-size:18px;font-weight:700}"
+            "h1{font-size:17px;font-weight:700;letter-spacing:-.3px;margin-bottom:8px}"
+            "p{font-size:13px;color:#9a9ab4;line-height:1.6}"
+            "</style></head><body>"
+            "<div class='card'><div class='ico'>✕</div><h1>asset unavailable</h1>"
+            "<p>this public link was unpublished or the file was removed.</p></div>"
+            "</body></html>"
         )
 
     ext = extract_extension(filename)
     ct = (content_type or "").split(";")[0].strip().lower()
+    icon, ico_cls, ext_label = get_file_visual(filename)
+    size_str = format_bytes_human(file_size)
+
     is_image = ext in MEDIA_IMAGE_EXTENSIONS or ext == "svg" or ct.startswith("image/")
     is_video = ext in MEDIA_VIDEO_EXTENSIONS or ct.startswith("video/")
     is_audio = ext in MEDIA_AUDIO_EXTENSIONS or ct.startswith("audio/")
     is_pdf = ext == "pdf" or ct == "application/pdf"
     is_office = ext in OFFICE_EMBED_EXTENSIONS
-    is_plain_text = ext not in {"html", "htm", "xhtml"} and (ext in TEXT_EXTENSIONS or ct.startswith("text/") or ct == "application/json")
+
+    chips_html = f'<span class="chip">{html.escape(ext_label)}</span>'
+    if size_str:
+        chips_html += f'<span class="chip chip-dim">{html.escape(size_str)}</span>'
+
+    hud_html = (
+        '<header class="hud">'
+        '<div class="hud-left">'
+        f'<span class="hud-ico {ico_cls}">{icon}</span>'
+        f'<span class="hud-name" title="{safe_name}">{safe_name}</span>'
+        f'<div class="hud-chips">{chips_html}</div>'
+        "</div>"
+        f'<a class="hud-open" href="{safe_url}" target="_blank" rel="noopener"><span>open</span>'
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13"><path d="M7 17 17 7M7 7h10v10"/></svg>'
+        "</a></header>"
+    )
 
     if is_image:
-        stage = f'<div class="stage center"><img class="media-img" src="{safe_url}" alt="{safe_name}"></div>'
+        stage_cls = "stage center studio-grid"
+        img_wrap_cls = "img-frame checker" if ext in {"svg", "png", "webp", "gif", "ico"} else "img-frame"
+        stage = f'<main class="{stage_cls}"><div class="{img_wrap_cls}"><img class="media-img" src="{safe_url}" alt="{safe_name}"></div></main>'
     elif is_video:
-        stage = f'<div class="stage center"><video class="media-video" src="{safe_url}" controls playsinline preload="metadata"></video></div>'
+        stage = f'<main class="stage center theater"><video class="media-video" src="{safe_url}" controls playsinline preload="metadata"></video></main>'
     elif is_audio:
         stage = (
-            '<div class="stage center"><div class="card">'
-            f'<div class="icon">🎵</div><div class="fname">{safe_name}</div>'
+            '<main class="stage center studio-grid">'
+            '<div class="media-card">'
+            f'<div class="art-tile {ico_cls}"><span>{icon}</span></div>'
+            f'<div class="card-name" title="{safe_name}">{safe_name}</div>'
+            f'<div class="card-chips">{chips_html}</div>'
             f'<audio class="media-audio" src="{safe_url}" controls preload="metadata"></audio>'
-            '</div></div>'
+            "</div></main>"
         )
     elif is_pdf:
-        stage = f'<iframe class="media-frame" src="{safe_url}" title="{safe_name}"></iframe>'
+        stage = f'<main class="stage frame-stage"><iframe class="media-frame" src="{safe_url}" title="{safe_name}"></iframe></main>'
     elif is_office:
         office_src = f"https://view.officeapps.live.com/op/embed.aspx?src={quote(direct_url, safe='')}"
-        stage = f'<iframe class="media-frame" src="{html.escape(office_src, quote=True)}" title="{safe_name}" allowfullscreen></iframe>'
-    elif is_plain_text:
-        stage = f'<iframe class="media-frame media-light" src="{safe_url}" title="{safe_name}"></iframe>'
+        stage = f'<main class="stage frame-stage"><iframe class="media-frame" src="{html.escape(office_src, quote=True)}" title="{safe_name}" allowfullscreen></iframe></main>'
+    elif text_preview is not None:
+        notice_html = (
+            '<div class="code-notice">showing first 512 KB · click open for full file</div>'
+            if text_truncated
+            else ""
+        )
+        stage = (
+            '<main class="stage code-stage">'
+            '<div class="code-shell">'
+            f"{notice_html}"
+            f'<pre class="code-pre"><code>{html.escape(text_preview)}</code></pre>'
+            "</div></main>"
+        )
     else:
         stage = (
-            '<div class="stage center"><div class="card">'
-            f'<div class="icon">📄</div><div class="fname">{safe_name}</div>'
-            f'<a class="open-btn" href="{safe_url}" target="_blank" rel="noopener">open / download</a>'
-            '</div></div>'
+            '<main class="stage center studio-grid">'
+            '<div class="media-card">'
+            f'<div class="art-tile {ico_cls}"><span>{icon}</span></div>'
+            f'<div class="card-name" title="{safe_name}">{safe_name}</div>'
+            f'<div class="card-chips">{chips_html}</div>'
+            f'<a class="open-cta" href="{safe_url}" target="_blank" rel="noopener">open / download</a>'
+            "</div></main>"
         )
 
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{safe_name} · GhostVault</title>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+        "<meta name='theme-color' content='#050509'>"
+        f"<title>{safe_name}</title>"
+        f"{font_links}"
         "<style>"
-        "*{box-sizing:border-box;margin:0;padding:0}"
-        "html,body{width:100%;height:100%;background:#050509;color:#f5f5fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;overflow:hidden}"
-        ".stage{width:100%;height:100%;display:flex;padding:12px}"
-        ".center{align-items:center;justify-content:center}"
-        ".media-img{max-width:100%;max-height:100%;object-fit:contain;border-radius:10px}"
-        ".media-video{max-width:100%;max-height:100%;width:100%;border-radius:10px;background:#000}"
-        ".media-audio{width:100%;margin-top:14px}"
-        ".media-frame{width:100%;height:100%;border:none;display:block;background:#0a0a12}"
-        ".media-light{background:#fff}"
-        ".card{width:100%;max-width:420px;background:rgba(20,20,32,.9);border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:28px 22px;text-align:center}"
-        ".icon{font-size:38px;margin-bottom:10px}"
-        ".fname{font-size:14.5px;font-weight:600;word-break:break-word;margin-bottom:14px}"
-        ".open-btn{display:inline-block;padding:11px 18px;border-radius:10px;background:linear-gradient(135deg,#a855f7,#ec4899 50%,#22d3ee);color:#fff;font-size:13.5px;font-weight:600;text-decoration:none}"
-        ".fab-open{position:fixed;right:12px;bottom:12px;z-index:10;padding:7px 12px;border-radius:999px;background:rgba(12,12,22,.82);border:1px solid rgba(255,255,255,.18);color:#e4e4f4;font-size:11.5px;font-family:monospace;text-decoration:none;backdrop-filter:blur(10px)}"
-        ".fab-open:hover{background:rgba(168,85,247,.32);border-color:#a855f7;color:#fff}"
+        "*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}"
+        "html,body{width:100%;height:100%;background:#050509;color:#f5f5fa;font-family:'Space Grotesk',-apple-system,BlinkMacSystemFont,sans-serif;overflow:hidden;-webkit-font-smoothing:antialiased}"
+        "body{display:flex;flex-direction:column}"
+        ".hud{height:48px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 14px;background:rgba(12,12,20,.88);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border-bottom:1px solid rgba(255,255,255,.07);position:relative;z-index:10}"
+        ".hud::after{content:'';position:absolute;bottom:-1px;left:0;right:0;height:1px;background:linear-gradient(90deg,transparent,rgba(168,85,247,.32),rgba(34,211,238,.25),transparent);pointer-events:none}"
+        ".hud-left{display:flex;align-items:center;gap:9px;min-width:0;flex:1}"
+        ".hud-ico{width:28px;height:28px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0}"
+        ".ico-pink{background:rgba(236,72,153,.16)}.ico-violet{background:rgba(168,85,247,.16)}.ico-cyan{background:rgba(34,211,238,.16)}.ico-rose{background:rgba(239,68,68,.16)}.ico-blue{background:rgba(59,130,246,.16)}.ico-amber{background:rgba(251,191,36,.16)}.ico-emerald{background:rgba(34,211,170,.16)}.ico-neutral{background:rgba(255,255,255,.07)}"
+        ".hud-name{font-size:13px;font-weight:600;color:#f2f2fa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+        ".hud-chips,.card-chips{display:flex;align-items:center;gap:6px;flex-shrink:0}"
+        ".chip{font-size:10px;font-family:'JetBrains Mono',monospace;padding:2px 7px;border-radius:999px;background:rgba(168,85,247,.14);border:1px solid rgba(168,85,247,.3);color:#e9d5ff}"
+        ".chip-dim{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.1);color:#9a9ab4}"
+        ".hud-open{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:8px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);color:#f5f5fa;font-size:11.5px;font-family:'JetBrains Mono',monospace;text-decoration:none;flex-shrink:0;transition:background .18s,border-color .18s}"
+        ".hud-open:hover{background:rgba(168,85,247,.2);border-color:rgba(168,85,247,.5)}"
+        ".stage{flex:1;min-height:0;width:100%;display:flex;position:relative;overflow:hidden}"
+        ".center{align-items:center;justify-content:center;padding:18px}"
+        ".studio-grid{background-color:#050509;background-image:radial-gradient(ellipse 60% 45% at 50% 0%,rgba(168,85,247,.11),transparent 65%),linear-gradient(rgba(255,255,255,.02) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.02) 1px,transparent 1px);background-size:100% 100%,44px 44px,44px 44px}"
+        ".theater{background:#030306;padding:12px}"
+        ".img-frame{max-width:100%;max-height:100%;display:flex;align-items:center;justify-content:center;border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,.08);background:rgba(14,14,22,.6);box-shadow:0 18px 46px rgba(0,0,0,.5);animation:fadeIn .3s ease both}"
+        ".img-frame.checker{background-image:linear-gradient(45deg,rgba(255,255,255,.04) 25%,transparent 25%),linear-gradient(-45deg,rgba(255,255,255,.04) 25%,transparent 25%),linear-gradient(45deg,transparent 75%,rgba(255,255,255,.04) 75%),linear-gradient(-45deg,transparent 75%,rgba(255,255,255,.04) 75%);background-size:18px 18px;background-position:0 0,0 9px,9px -9px,-9px 0}"
+        "@keyframes fadeIn{from{opacity:0;transform:scale(.985)}to{opacity:1;transform:scale(1)}}"
+        ".media-img{display:block;max-width:calc(100vw - 38px);max-height:calc(100dvh - 88px);object-fit:contain}"
+        ".media-video{max-width:100%;max-height:100%;width:100%;border-radius:12px;border:1px solid rgba(255,255,255,.08);background:#000;box-shadow:0 18px 44px rgba(0,0,0,.55)}"
+        ".frame-stage{padding:0;background:#08080f}"
+        ".media-frame{width:100%;height:100%;border:none;display:block;background:#08080f}"
+        ".code-stage{padding:16px;background:#050509}"
+        ".code-shell{width:100%;height:100%;display:flex;flex-direction:column;background:rgba(15,15,24,.92);border:1px solid rgba(255,255,255,.08);border-radius:14px;overflow:hidden}"
+        ".code-notice{padding:8px 14px;background:rgba(251,191,36,.1);border-bottom:1px solid rgba(251,191,36,.25);color:#fde68a;font-size:11.5px;font-family:'JetBrains Mono',monospace;flex-shrink:0}"
+        ".code-pre{flex:1;overflow:auto;padding:18px 20px;font-family:'JetBrains Mono',monospace;font-size:12.5px;line-height:1.7;color:#d6d8e8;white-space:pre-wrap;word-break:break-word;tab-size:2}"
+        ".media-card{width:100%;max-width:420px;background:rgba(16,16,26,.82);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid rgba(255,255,255,.08);border-radius:20px;padding:28px 24px;text-align:center;position:relative;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.48);animation:fadeIn .32s ease both}"
+        ".media-card::before{content:'';position:absolute;top:0;left:24px;right:24px;height:1px;background:linear-gradient(90deg,transparent,rgba(168,85,247,.55),rgba(34,211,238,.4),transparent)}"
+        ".art-tile{width:76px;height:76px;border-radius:20px;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:34px;border:1px solid rgba(255,255,255,.08)}"
+        ".card-name{font-size:15.5px;font-weight:600;color:#f5f5fa;word-break:break-word;margin-bottom:10px}"
+        ".card-chips{justify-content:center;margin-bottom:18px}"
+        ".media-audio{width:100%;height:42px;border-radius:10px;color-scheme:dark}"
+        ".open-cta{display:inline-flex;align-items:center;justify-content:center;width:100%;padding:12px 18px;border-radius:11px;background:linear-gradient(135deg,#a855f7 0%,#ec4899 52%,#22d3ee 100%);color:#fff;font-size:14px;font-weight:600;text-decoration:none;transition:transform .18s,opacity .18s}"
+        ".open-cta:hover{transform:translateY(-1px);opacity:.94}"
+        "::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.12);border-radius:8px}"
+        "@media (max-width:520px){.hud-chips{display:none}.hud{padding:0 10px}.center{padding:10px}.media-img{max-width:calc(100vw - 22px);max-height:calc(100dvh - 70px)}.code-stage{padding:10px}}"
+        "@media (max-height:360px){.hud{position:fixed;top:8px;right:8px;left:auto;height:auto;padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.14)}.hud::after,.hud-left{display:none}.hud-open{border:none;background:transparent;padding:4px 9px}.center{padding:6px}.media-img{max-width:calc(100vw - 14px);max-height:calc(100dvh - 14px)}}"
         "</style></head><body>"
-        f"{stage}"
-        f'<a class="fab-open" href="{safe_url}" target="_blank" rel="noopener">open ↗</a>'
+        f"{hud_html}{stage}"
         "</body></html>"
     )
 
@@ -2829,6 +3126,7 @@ def publish_public_asset(req: PublicPublishRequest, request: Request, user: str 
         "key": req.key,
         "filename": disp_name,
         "content_type": content_type,
+        "size": int(head.get("ContentLength", 0)),
         "created_at": now,
     }
     append_activity(meta, "publish", disp_name)
@@ -2966,7 +3264,8 @@ def access_public_embed_get(asset_id: str, request: Request):
 
     key = item.get("key", "")
     filename = item.get("filename") or extract_display_name(key)
-    if not object_exists(key):
+    head = get_object_head_or_none(key)
+    if not head:
         if meta is not None:
             meta.get("public_assets", {}).pop(asset_id, None)
             try:
@@ -2975,11 +3274,48 @@ def access_public_embed_get(asset_id: str, request: Request):
                 pass
         return HTMLResponse(render_embed_page("", "", "", not_found=True), status_code=404, headers=NO_STORE_HEADERS)
 
+    live_size = int(head.get("ContentLength", 0))
     base_url = build_public_base_url(request)
     direct_url, _ = build_public_urls(base_url, asset_id, filename)
-    ct = item.get("content_type") or guess_content_type_for_name(filename)
+    ct = item.get("content_type") or resolve_content_type(key, head.get("ContentType", ""))
+
+    ext = extract_extension(filename)
+    ct_base = ct.split(";")[0].strip().lower()
+    is_plain_text = (
+        ext not in {"html", "htm", "xhtml", "svg"}
+        and (ext in TEXT_EXTENSIONS or ct_base.startswith("text/") or ct_base == "application/json")
+    )
+
+    text_preview = None
+    text_truncated = False
+    if is_plain_text:
+        try:
+            if live_size == 0:
+                text_preview = ""
+            elif live_size > PARTIAL_TEXT_BYTES:
+                obj = s3.get_object(
+                    Bucket=B2_BUCKET_NAME,
+                    Key=key,
+                    Range=f"bytes=0-{PARTIAL_TEXT_BYTES - 1}",
+                )
+                text_preview = decode_text_bytes(obj["Body"].read())
+                text_truncated = True
+            else:
+                obj = s3.get_object(Bucket=B2_BUCKET_NAME, Key=key)
+                text_preview = decode_text_bytes(obj["Body"].read())
+        except (ClientError, BotoCoreError):
+            text_preview = None
+
     return HTMLResponse(
-        render_embed_page(filename, ct, direct_url, not_found=False),
+        render_embed_page(
+            filename,
+            ct,
+            direct_url,
+            not_found=False,
+            file_size=live_size,
+            text_preview=text_preview,
+            text_truncated=text_truncated,
+        ),
         status_code=200,
         headers=NO_STORE_HEADERS,
     )
