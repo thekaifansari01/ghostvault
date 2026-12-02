@@ -132,6 +132,71 @@ function toggleViewMode() {
   applyFilter();
 }
 
+let ghostGulpTimer = null;
+
+function syncGhostVibeTag(overrideText = null) {
+  const tag = $('ghost-vibe-tag');
+  if (!tag) return;
+  if (overrideText) {
+    tag.textContent = overrideText;
+    return;
+  }
+  tag.textContent = isUploadEncryptEnabled() ? '🕶️ stealth aes-256' : '👻 zero traces fr';
+}
+
+function triggerGhostGulp() {
+  if (!uploadZone) return;
+  if (ghostGulpTimer) clearTimeout(ghostGulpTimer);
+  uploadZone.classList.remove('ghost-gulp');
+  void uploadZone.offsetWidth;
+  uploadZone.classList.add('ghost-gulp');
+  syncGhostVibeTag('😋 nom nom · stashed');
+  ghostGulpTimer = setTimeout(() => {
+    uploadZone.classList.remove('ghost-gulp');
+    syncGhostVibeTag();
+    ghostGulpTimer = null;
+  }, 950);
+}
+
+function initGhostZone() {
+  if (!uploadZone) return;
+  if (window.matchMedia('(hover: none)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const face = uploadZone.querySelector('.ghost-face');
+  const pupils = Array.from(uploadZone.querySelectorAll('.ghost-pupil'));
+  if (!face || !pupils.length) return;
+
+  let targetX = 0;
+  let targetY = 0;
+  let rafId = null;
+
+  const updatePupils = () => {
+    rafId = null;
+    if (appView.classList.contains('hidden') || state.trashMode || isAnyModalOpen() || window.innerWidth <= 720) return;
+    const rect = face.getBoundingClientRect();
+    if (!rect.width || rect.bottom < -80 || rect.top > window.innerHeight + 80) return;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = targetX - cx;
+    const dy = targetY - cy;
+    const dist = Math.hypot(dx, dy) || 1;
+    const factor = Math.min(1, dist / 240);
+    const ox = (dx / dist) * 4.2 * factor;
+    const oy = (dy / dist) * 3.2 * factor;
+    const tr = `translate3d(${ox.toFixed(2)}px, ${oy.toFixed(2)}px, 0)`;
+    for (const p of pupils) p.style.transform = tr;
+  };
+
+  document.addEventListener('mousemove', (e) => {
+    targetX = e.clientX;
+    targetY = e.clientY;
+    if (!rafId) rafId = requestAnimationFrame(updatePupils);
+  }, { passive: true });
+
+  document.addEventListener('mouseleave', () => {
+    for (const p of pupils) p.style.transform = 'translate3d(0, 0, 0)';
+  });
+}
+
 function setUploadEncrypt(enabled) {
   const val = Boolean(enabled);
   const cb = $('upload-encrypt-toggle');
@@ -141,6 +206,9 @@ function setUploadEncrypt(enabled) {
     btn.classList.toggle('active', val);
     btn.setAttribute('aria-pressed', String(val));
   }
+  uploadZone?.classList.toggle('ghost-encrypted', val);
+  globalDropOverlay?.classList.toggle('ghost-encrypted', val);
+  syncGhostVibeTag();
 }
 
 function isUploadEncryptEnabled() {
@@ -3112,6 +3180,7 @@ function updateGlobalDropTarget(target) {
 
 function hideGlobalDropOverlay() {
   globalDragDepth = 0;
+  uploadZone?.classList.remove('dragover');
   globalDropOverlay?.classList.add('hidden');
   globalDropOverlay?.setAttribute('aria-hidden', 'true');
 }
@@ -3121,6 +3190,7 @@ document.addEventListener('dragenter', (e) => {
   e.preventDefault();
   globalDragDepth += 1;
   updateGlobalDropTarget(e.target);
+  uploadZone?.classList.add('dragover');
   globalDropOverlay?.classList.remove('hidden');
   globalDropOverlay?.setAttribute('aria-hidden', 'false');
 });
@@ -3159,6 +3229,7 @@ document.addEventListener('drop', async (e) => {
   try {
     const { entries, hasDirectory } = await extractDroppedEntries(e.dataTransfer);
     if (!entries.length) return;
+    triggerGhostGulp();
     if (hasDirectory) {
       await handleFolderEntries(entries, targetFolder);
     } else {
@@ -3179,6 +3250,7 @@ fileInput.addEventListener('change', async () => {
   const files = Array.from(fileInput.files || []);
   fileInput.value = '';
   if (!files.length) return;
+  triggerGhostGulp();
   await enqueueUploadEntries(
     files.map((file) => ({ file, relativePath: file.name })),
     {
@@ -3193,6 +3265,7 @@ folderInput.addEventListener('change', async () => {
   const entries = extractInputFolderFiles(folderInput.files);
   folderInput.value = '';
   if (!entries.length) return;
+  triggerGhostGulp();
   await handleFolderEntries(entries);
 });
 
@@ -3424,6 +3497,7 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   initCustomCursor();
+  initGhostZone();
   initTiltOn(document.querySelectorAll('[data-tilt]'));
   setGreeting();
 

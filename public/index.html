@@ -35,10 +35,47 @@
 </div>
 
 <div id="global-drop-overlay" class="global-drop-overlay hidden" aria-hidden="true">
+  <svg class="ghost-defs" aria-hidden="true">
+    <defs>
+      <clipPath id="gv-drop-ghost-clip" clipPathUnits="objectBoundingBox">
+        <path d="M 0.0227 0.3742 C 0.0227 0.1097, 0.2182 0.0258, 0.5000 0.0258 C 0.7818 0.0258, 0.9773 0.1097, 0.9773 0.3742 L 0.9773 0.8839 Q 0.9091 0.9935, 0.8409 0.8839 T 0.7045 0.8839 T 0.5682 0.8839 T 0.4318 0.8839 T 0.2955 0.8839 T 0.1591 0.8839 T 0.0227 0.8839 Z"/>
+      </clipPath>
+    </defs>
+  </svg>
   <div class="global-drop-box">
-    <div class="global-drop-icon">☁️</div>
-    <strong>drop anywhere to upload</strong>
-    <span id="global-drop-target">into: stash (root)</span>
+    <div class="global-drop-glass" aria-hidden="true"></div>
+    <svg class="global-drop-shell" viewBox="0 0 440 310" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="gv-drop-stroke-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="var(--violet)"/>
+          <stop offset="50%" stop-color="var(--pink)"/>
+          <stop offset="100%" stop-color="var(--cyan)"/>
+        </linearGradient>
+      </defs>
+      <path class="global-drop-stroke" vector-effect="non-scaling-stroke" d="M 10 116 C 10 34, 96 8, 220 8 C 344 8, 430 34, 430 116 L 430 274 Q 400 308, 370 274 T 310 274 T 250 274 T 190 274 T 130 274 T 70 274 T 10 274 Z"/>
+    </svg>
+    <div class="global-drop-inner">
+      <div class="ghost-face-wrap ghost-face-hungry" aria-hidden="true">
+        <span class="ghost-suction-ring"></span>
+        <span class="ghost-suction-ring ghost-suction-ring-2"></span>
+        <div class="ghost-face">
+          <div class="ghost-eyes">
+            <span class="ghost-eye"><span class="ghost-pupil"></span></span>
+            <span class="ghost-eye"><span class="ghost-pupil"></span></span>
+          </div>
+          <div class="ghost-shades">
+            <span class="ghost-shade-lens"></span>
+            <span class="ghost-shade-bridge"></span>
+            <span class="ghost-shade-lens"></span>
+          </div>
+          <span class="ghost-cheek ghost-cheek-l"></span>
+          <span class="ghost-cheek ghost-cheek-r"></span>
+          <span class="ghost-mouth"></span>
+        </div>
+      </div>
+      <strong>feed the ghost</strong>
+      <span id="global-drop-target">into: stash (root)</span>
+    </div>
   </div>
 </div>
 
@@ -238,15 +275,46 @@
     <section class="upload-zone cursor-magnetic" id="upload-zone" tabindex="0" role="button" aria-label="Upload files or folders">
       <input type="file" id="file-input" multiple hidden>
       <input type="file" id="folder-input" webkitdirectory directory multiple hidden>
+      <svg class="ghost-defs" aria-hidden="true">
+        <defs>
+          <clipPath id="gv-ghost-clip" clipPathUnits="objectBoundingBox">
+            <path d="M 0.0067 0.3485 C 0.0067 0.0909, 0.1682 0.0227, 0.5000 0.0227 C 0.8318 0.0227, 0.9933 0.0909, 0.9933 0.3485 L 0.9933 0.8939 Q 0.9484 1.0000, 0.9036 0.8939 T 0.8139 0.8939 T 0.7242 0.8939 T 0.6345 0.8939 T 0.5448 0.8939 T 0.4552 0.8939 T 0.3655 0.8939 T 0.2758 0.8939 T 0.1861 0.8939 T 0.0964 0.8939 T 0.0067 0.8939 Z"/>
+          </clipPath>
+        </defs>
+      </svg>
+      <div class="ghost-glass-bg" aria-hidden="true"></div>
+      <svg class="ghost-shell-svg" viewBox="0 0 892 264" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="gv-ghost-stroke-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="var(--violet)"/>
+            <stop offset="50%" stop-color="var(--pink)"/>
+            <stop offset="100%" stop-color="var(--cyan)"/>
+          </linearGradient>
+        </defs>
+        <path class="ghost-stroke-base" vector-effect="non-scaling-stroke" d="M 6 92 C 6 24, 150 6, 446 6 C 742 6, 886 24, 886 92 L 886 236 Q 846 264, 806 236 T 726 236 T 646 236 T 566 236 T 486 236 T 406 236 T 326 236 T 246 236 T 166 236 T 86 236 T 6 236 Z"/>
+        <path class="ghost-stroke-glow" vector-effect="non-scaling-stroke" d="M 6 92 C 6 24, 150 6, 446 6 C 742 6, 886 24, 886 92 L 886 236 Q 846 264, 806 236 T 726 236 T 646 236 T 566 236 T 486 236 T 406 236 T 326 236 T 246 236 T 166 236 T 86 236 T 6 236 Z"/>
+      </svg>
+      <span id="ghost-vibe-tag" class="ghost-vibe-tag" aria-hidden="true">👻 zero traces fr</span>
       <div class="upload-inner">
-        <div class="upload-icon-wrap">
-          <span class="upload-pulse"></span>
-          <span class="upload-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="34" height="34"><path d="M12 13v8"/><path d="m8 17 4-4 4 4"/><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/></svg>
-          </span>
+        <div class="ghost-face-wrap" aria-hidden="true">
+          <span class="ghost-suction-ring"></span>
+          <div class="ghost-face">
+            <div class="ghost-eyes">
+              <span class="ghost-eye"><span class="ghost-pupil"></span></span>
+              <span class="ghost-eye"><span class="ghost-pupil"></span></span>
+            </div>
+            <div class="ghost-shades">
+              <span class="ghost-shade-lens"></span>
+              <span class="ghost-shade-bridge"></span>
+              <span class="ghost-shade-lens"></span>
+            </div>
+            <span class="ghost-cheek ghost-cheek-l"></span>
+            <span class="ghost-cheek ghost-cheek-r"></span>
+            <span class="ghost-mouth"></span>
+          </div>
         </div>
         <div class="upload-text">
-          <strong>drop files or folders anywhere</strong>
+          <strong>drop files or folders — i won't snitch</strong>
           <span>paste files or text · up to 500 MB (100 MB encrypted)</span>
         </div>
         <div class="upload-quick-actions">
