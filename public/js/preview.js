@@ -73,8 +73,15 @@ function revokeAllBlobUrls() {
   pState.blobUrls = [];
 }
 
+function cancelPdfRenderTask() {
+  if (pState.pdfRenderTask) {
+    try { pState.pdfRenderTask.cancel(); } catch (_) {}
+    pState.pdfRenderTask = null;
+  }
+}
+
 function destroyPdfDoc() {
-  destroyPdfDoc();
+  cancelPdfRenderTask();
   if (pState.pdfDoc) {
     try { pState.pdfDoc.destroy(); } catch (_) {}
     pState.pdfDoc = null;
@@ -488,7 +495,7 @@ async function renderPdfPage(pageNum) {
   $('pdf-prev').disabled = target <= 1;
   $('pdf-next').disabled = target >= total;
 
-  destroyPdfDoc();
+  cancelPdfRenderTask();
 
   const page = await pState.pdfDoc.getPage(target);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -523,6 +530,7 @@ async function renderPdfView(url, reqId) {
   bar.classList.remove('hidden');
 
   if (pState.pdfMode === 'native') {
+    destroyPdfDoc();
     $('pdf-prev').classList.add('hidden');
     $('pdf-page-info').classList.add('hidden');
     $('pdf-next').classList.add('hidden');
