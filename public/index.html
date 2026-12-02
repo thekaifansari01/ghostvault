@@ -83,9 +83,34 @@
   <div class="login-shell">
     <div class="login-card" data-tilt data-tilt-max="5" data-tilt-speed="400" data-tilt-glare="true" data-tilt-max-glare="0.2">
       <header class="brand">
-        <div class="brand-logo-wrap">
-          <img src="/assets/favicon.png" alt="" class="brand-logo" draggable="false">
-          <span class="brand-logo-glow" aria-hidden="true"></span>
+        <div class="login-ghost-wrap" aria-hidden="true">
+          <span class="brand-logo-glow"></span>
+          <div id="login-ghost" class="login-ghost">
+            <svg class="login-ghost-svg" viewBox="0 0 92 96" fill="none">
+              <defs>
+                <linearGradient id="gv-login-ghost-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="var(--violet)"/>
+                  <stop offset="50%" stop-color="var(--pink)"/>
+                  <stop offset="100%" stop-color="var(--cyan)"/>
+                </linearGradient>
+              </defs>
+              <path class="login-ghost-body" d="M 10 44 C 10 18, 26 6, 46 6 C 66 6, 82 18, 82 44 L 82 81 Q 73 91, 64 81 Q 55 71, 46 81 Q 37 91, 28 81 Q 19 71, 10 81 Z"/>
+            </svg>
+            <div class="login-ghost-face">
+              <div class="login-ghost-eyes">
+                <span class="login-ghost-eye"><span class="login-ghost-pupil"></span></span>
+                <span class="login-ghost-eye"><span class="login-ghost-pupil"></span></span>
+              </div>
+              <div class="login-ghost-shades">
+                <span class="login-shade-lens"></span>
+                <span class="login-shade-bridge"></span>
+                <span class="login-shade-lens"></span>
+              </div>
+              <span class="login-ghost-cheek login-ghost-cheek-l"></span>
+              <span class="login-ghost-cheek login-ghost-cheek-r"></span>
+              <span class="login-ghost-mouth"></span>
+            </div>
+          </div>
         </div>
         <h1 class="brand-name">Ghost<span>Vault</span></h1>
         <p class="brand-tagline">stash it · lock it · zero traces</p>
@@ -760,7 +785,22 @@
 <div id="crypto-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="crypto-title">
   <div class="modal-backdrop" data-close-crypto></div>
   <div class="confirm-content">
-    <div class="confirm-icon">🔐</div>
+    <div class="confirm-icon modal-ghost-orb" aria-hidden="true">
+      <svg class="modal-ghost-svg" viewBox="0 0 64 64" fill="none">
+        <defs>
+          <linearGradient id="gv-crypto-ghost-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="var(--violet)"/>
+            <stop offset="55%" stop-color="var(--pink)"/>
+            <stop offset="100%" stop-color="var(--cyan)"/>
+          </linearGradient>
+        </defs>
+        <path d="M 11 31 C 11 15, 20 8, 32 8 C 44 8, 53 15, 53 31 L 53 51 Q 47.5 57, 42 51 Q 37 45, 32 51 Q 27 57, 22 51 Q 16.5 45, 11 51 Z" fill="rgba(26,26,44,0.9)" stroke="url(#gv-crypto-ghost-grad)" stroke-width="2.2" stroke-linejoin="round"/>
+        <rect x="17" y="23" width="13" height="8" rx="3" fill="#0d0d18" stroke="var(--violet)" stroke-width="1.6"/>
+        <rect x="34" y="23" width="13" height="8" rx="3" fill="#0d0d18" stroke="var(--violet)" stroke-width="1.6"/>
+        <line x1="30" y1="26.5" x2="34" y2="26.5" stroke="var(--violet)" stroke-width="1.8"/>
+        <path d="M 27 38 Q 32 42, 37 38" stroke="var(--cyan)" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </div>
     <h4 id="crypto-title">passphrase required</h4>
     <p id="crypto-desc">enter a passphrase to encrypt or unlock this file.</p>
     <div class="input-wrap password-wrap crypto-field">

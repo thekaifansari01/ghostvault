@@ -257,6 +257,122 @@ function initGhostZone() {
   });
 }
 
+let loginGhostSpookTimer = null;
+
+function setLoginGhostPupils(ox, oy) {
+  const ghost = $('login-ghost');
+  if (!ghost) return;
+  const tr = `translate3d(${ox.toFixed(2)}px, ${oy.toFixed(2)}px, 0)`;
+  ghost.querySelectorAll('.login-ghost-pupil').forEach((p) => {
+    p.style.transform = tr;
+  });
+}
+
+function syncLoginGhostState() {
+  const ghost = $('login-ghost');
+  if (!ghost) return;
+  const pwVisible = passwordInput.type === 'text';
+  const pwFocused = document.activeElement === passwordInput;
+  ghost.classList.toggle('ghost-locked', state.locked);
+  ghost.classList.toggle('ghost-peek', !state.locked && pwVisible);
+  ghost.classList.toggle('ghost-privacy', !state.locked && pwFocused && !pwVisible);
+  if (pwVisible) setLoginGhostPupils(1.8, 2.2);
+}
+
+function triggerLoginGhostSpook() {
+  const ghost = $('login-ghost');
+  if (!ghost) return;
+  if (loginGhostSpookTimer) clearTimeout(loginGhostSpookTimer);
+  ghost.classList.remove('ghost-spook', 'ghost-happy');
+  void ghost.offsetWidth;
+  ghost.classList.add('ghost-spook');
+  setLoginGhostPupils(0, 0);
+  loginGhostSpookTimer = setTimeout(() => {
+    ghost.classList.remove('ghost-spook');
+    syncLoginGhostState();
+    loginGhostSpookTimer = null;
+  }, 750);
+}
+
+function resetLoginGhost() {
+  const ghost = $('login-ghost');
+  if (loginGhostSpookTimer) {
+    clearTimeout(loginGhostSpookTimer);
+    loginGhostSpookTimer = null;
+  }
+  if (passwordInput) passwordInput.type = 'password';
+  if (pwToggle) {
+    pwToggle.setAttribute('aria-pressed', 'false');
+    pwToggle.setAttribute('aria-label', 'Show password');
+  }
+  if (ghost) {
+    ghost.classList.remove('ghost-privacy', 'ghost-peek', 'ghost-spook', 'ghost-happy', 'ghost-locked');
+  }
+  setLoginGhostPupils(0, 0);
+}
+
+function initLoginGhost() {
+  const ghost = $('login-ghost');
+  if (!ghost) return;
+  const usernameEl = $('username');
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const trackInput = (el) => {
+    const ratio = Math.min(1, (el.value.length || 0) / 18);
+    setLoginGhostPupils(-2.4 + ratio * 4.8, 2.4);
+  };
+
+  if (usernameEl) {
+    usernameEl.addEventListener('focus', () => {
+      syncLoginGhostState();
+      trackInput(usernameEl);
+    });
+    usernameEl.addEventListener('input', () => trackInput(usernameEl));
+    usernameEl.addEventListener('blur', () => {
+      if (document.activeElement !== passwordInput) setLoginGhostPupils(0, 0);
+    });
+  }
+
+  if (passwordInput) {
+    passwordInput.addEventListener('focus', syncLoginGhostState);
+    passwordInput.addEventListener('blur', (e) => {
+      if (e.relatedTarget === pwToggle) return;
+      syncLoginGhostState();
+    });
+  }
+
+  if (unlockOtpInput) {
+    unlockOtpInput.addEventListener('focus', () => setLoginGhostPupils(0, 2.5));
+    unlockOtpInput.addEventListener('blur', () => setLoginGhostPupils(0, 0));
+  }
+
+  if (window.matchMedia('(hover: none)').matches || reduced) return;
+
+  let tx = 0;
+  let ty = 0;
+  let rafId = null;
+
+  const paintPupils = () => {
+    rafId = null;
+    if (loginView.classList.contains('hidden')) return;
+    if (document.activeElement === usernameEl || document.activeElement === passwordInput) return;
+    const rect = ghost.getBoundingClientRect();
+    if (!rect.width) return;
+    const dx = tx - (rect.left + rect.width / 2);
+    const dy = ty - (rect.top + rect.height / 2);
+    const dist = Math.hypot(dx, dy) || 1;
+    const factor = Math.min(1, dist / 220);
+    setLoginGhostPupils((dx / dist) * 3.1 * factor, (dy / dist) * 2.5 * factor);
+  };
+
+  document.addEventListener('mousemove', (e) => {
+    if (loginView.classList.contains('hidden')) return;
+    tx = e.clientX;
+    ty = e.clientY;
+    if (!rafId) rafId = requestAnimationFrame(paintPupils);
+  }, { passive: true });
+}
+
 function setUploadEncrypt(enabled) {
   const val = Boolean(enabled);
   const cb = $('upload-encrypt-toggle');
@@ -438,6 +554,7 @@ function enterLockMode(message = '') {
   unlockEmailForm.classList.remove('hidden');
   unlockOtpForm.classList.add('hidden');
   loginError.textContent = message;
+  syncLoginGhostState();
   setTimeout(() => unlockEmailInput.focus(), 80);
 }
 
@@ -451,6 +568,7 @@ function exitLockMode(toastMsg = '') {
   unlockFlow.classList.add('hidden');
   loginForm.classList.remove('hidden');
   loginError.textContent = '';
+  resetLoginGhost();
   if (toastMsg) showToast(toastMsg, 'success');
   setTimeout(() => $('username').focus(), 80);
 }
@@ -655,6 +773,7 @@ function doLogout(message = '', instant = false) {
   else transitionView(switchToLogin);
 
   topbar?.classList.remove('scrolled');
+  resetLoginGhost();
   loginError.textContent = message || '';
   destroyTiltIn(filesList);
   filesList.innerHTML = '';
@@ -976,6 +1095,47 @@ function applyFilter() {
   updateBulkBar();
 }
 
+function renderMiniGhost(mood = 'chill') {
+  const gradId = `gv-empty-ghost-${mood}`;
+  let face = `
+    <ellipse cx="26" cy="31" rx="3.4" ry="4.4" fill="#f5f5fa"/>
+    <ellipse cx="46" cy="31" rx="3.4" ry="4.4" fill="#f5f5fa"/>
+    <circle cx="27" cy="30" r="1.2" fill="#090912"/>
+    <circle cx="47" cy="30" r="1.2" fill="#090912"/>
+    <path d="M 31 41 Q 36 45, 41 41" stroke="var(--cyan)" stroke-width="2.2" stroke-linecap="round"/>
+  `;
+  if (mood === 'confused') {
+    face = `
+      <ellipse cx="26" cy="30" rx="4" ry="4.6" fill="#f5f5fa"/>
+      <ellipse cx="46" cy="31" rx="3.2" ry="3.8" fill="#f5f5fa"/>
+      <circle cx="27.2" cy="29.5" r="1.4" fill="#090912"/>
+      <circle cx="46.8" cy="30.5" r="1.2" fill="#090912"/>
+      <circle cx="36" cy="42" r="3.4" fill="rgba(168,85,247,0.22)" stroke="var(--pink)" stroke-width="2"/>
+    `;
+  } else if (mood === 'sleepy') {
+    face = `
+      <path d="M 21 32 Q 26 36, 31 32" stroke="#f5f5fa" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M 41 32 Q 46 36, 51 32" stroke="#f5f5fa" stroke-width="2.2" stroke-linecap="round"/>
+      <circle cx="36" cy="42" r="2.6" fill="none" stroke="var(--cyan)" stroke-width="1.8"/>
+      <text x="54" y="18" fill="var(--cyan)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700">z</text>
+    `;
+  }
+  return `
+    <div class="empty-ghost-wrap" aria-hidden="true">
+      <svg class="empty-ghost-svg" viewBox="0 0 72 76" fill="none">
+        <defs>
+          <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="var(--violet)"/>
+            <stop offset="50%" stop-color="var(--pink)"/>
+            <stop offset="100%" stop-color="var(--cyan)"/>
+          </linearGradient>
+        </defs>
+        <path d="M 10 36 C 10 15, 22 6, 36 6 C 50 6, 62 15, 62 36 L 62 63 Q 55.5 71, 49 63 Q 42.5 55, 36 63 Q 29.5 71, 23 63 Q 16.5 55, 10 63 Z" fill="rgba(22,22,36,0.88)" stroke="url(#${gradId})" stroke-width="2.2" stroke-linejoin="round"/>
+        ${face}
+      </svg>
+    </div>`;
+}
+
 function renderTrashItems(items, query) {
   destroyTiltIn(filesList);
   filesList.classList.remove('grid-view');
@@ -984,7 +1144,7 @@ function renderTrashItems(items, query) {
     countChip.textContent = '';
     filesList.innerHTML = `
       <div class="empty-state">
-        <div class="icon">🪦</div>
+        ${renderMiniGhost(query ? 'confused' : 'sleepy')}
         <p>${query ? `ghosted — nothing matched "${escapeHtml(query)}"` : 'graveyard is chill'}</p>
         <p class="hint">deleted files haunt here for 7 days before vanishing</p>
       </div>`;
@@ -1043,14 +1203,14 @@ function renderStashItems(subfolders, files, query) {
     if (query || state.filterType !== 'all' || state.activeTag) {
       filesList.innerHTML = `
         <div class="empty-state">
-          <div class="icon">👻</div>
+          ${renderMiniGhost('confused')}
           <p>ghosted — nothing matched</p>
           <p class="hint">try clearing search, filter, or tag</p>
         </div>`;
     } else {
       filesList.innerHTML = `
         <div class="empty-state">
-          <div class="icon">👻</div>
+          ${renderMiniGhost('chill')}
           <p>${state.currentFolder ? "this folder's a ghost town" : 'ghost town in here'}</p>
           <p class="hint">drop files or folders anywhere — i won't snitch ✨</p>
         </div>`;
@@ -2570,6 +2730,7 @@ pwToggle.addEventListener('click', () => {
   pwToggle.setAttribute('aria-pressed', String(!isText));
   pwToggle.setAttribute('aria-label', isText ? 'Show password' : 'Hide password');
   passwordInput.focus();
+  syncLoginGhostState();
   playSound('pop');
 });
 
@@ -2737,11 +2898,13 @@ loginForm.addEventListener('submit', async (e) => {
 
   if (!username || !password) {
     loginError.textContent = 'both fields, please ✋';
+    triggerLoginGhostSpook();
     playSound('delete');
     return;
   }
   if (!navigator.onLine) {
     loginError.textContent = "you're offline — try again when connected";
+    triggerLoginGhostSpook();
     return;
   }
 
@@ -2756,6 +2919,7 @@ loginForm.addEventListener('submit', async (e) => {
     });
     if (res.status === 423) {
       enterLockMode('');
+      triggerLoginGhostSpook();
       showToast('vault locked — verify owner email', 'warning');
       playSound('delete');
       return;
@@ -2769,10 +2933,13 @@ loginForm.addEventListener('submit', async (e) => {
 
     setAuthSession(data.token, data.expires_in);
     loginForm.reset();
+    resetLoginGhost();
+    $('login-ghost')?.classList.add('ghost-happy');
     playSound('success');
     showApp();
   } catch (err) {
     loginError.textContent = err.message || 'Login failed';
+    triggerLoginGhostSpook();
     playSound('delete');
   } finally {
     setButtonLoading(loginBtn, false, 'slip inside', 'slipping in…');
@@ -2928,6 +3095,7 @@ $('upload-encrypt-toggle').addEventListener('change', () => {
 });
 initCustomCursor();
   initCardSpotlight();
+  initLoginGhost();
   initGhostZone();
   setUploadEncrypt(isUploadEncryptEnabled());
   initTiltOn(document.querySelectorAll('[data-tilt]'));
