@@ -82,7 +82,7 @@ PARTIAL_TEXT_BYTES = 512 * 1024
 SNIFF_BYTES = 8192
 PRESIGN_EXPIRY_SECONDS = 300
 SHARE_PRESIGN_EXPIRY_SECONDS = 300
-PUBLIC_PRESIGN_EXPIRY_SECONDS = 600
+PUBLIC_PRESIGN_EXPIRY_SECONDS = 180
 SHARE_MAX_PASSWORD_ATTEMPTS = 10
 MAX_BATCH_UPLOAD = 50
 MAX_BATCH_DOWNLOAD = 100
@@ -116,10 +116,12 @@ LINK_PREVIEW_BOT_RE = re.compile(
 NO_STORE_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate",
     "Pragma": "no-cache",
+    "CDN-Cache-Control": "no-store",
+    "Vercel-CDN-Cache-Control": "no-store",
 }
 
 PUBLIC_CACHE_HEADERS = {
-    "Cache-Control": "public, max-age=60",
+    **NO_STORE_HEADERS,
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
 }
@@ -2950,7 +2952,7 @@ def access_public_embed_head(asset_id: str, request: Request):
     _, item = resolve_public_asset_item(asset_id)
     if not item or not object_exists(item.get("key", "")):
         return Response(status_code=404, headers=NO_STORE_HEADERS)
-    return Response(status_code=200, headers={"Cache-Control": "public, max-age=60"})
+    return Response(status_code=200, headers=NO_STORE_HEADERS)
 
 
 @app.get("/e/{asset_id}")
@@ -2979,5 +2981,5 @@ def access_public_embed_get(asset_id: str, request: Request):
     return HTMLResponse(
         render_embed_page(filename, ct, direct_url, not_found=False),
         status_code=200,
-        headers={"Cache-Control": "public, max-age=60"},
+        headers=NO_STORE_HEADERS,
     )

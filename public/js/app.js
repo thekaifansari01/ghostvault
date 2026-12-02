@@ -1402,8 +1402,14 @@ function buildPublicEmbedSnippet(asset) {
 
 function renderPublicEmbedPanel() {
   const asset = shareKey ? getPublicAsset(shareKey) : null;
+  const unpubBtn = $('public-unpublish-btn');
   $('public-unpublished-box').classList.toggle('hidden', Boolean(asset));
   $('public-published-box').classList.toggle('hidden', !asset);
+  if (unpubBtn) {
+    unpubBtn.disabled = false;
+    unpubBtn.textContent = 'unpublish';
+    if (!asset) delete unpubBtn.dataset.assetId;
+  }
   if (!asset) return;
 
   const snippet = buildPublicEmbedSnippet(asset);
@@ -1411,7 +1417,7 @@ function renderPublicEmbedPanel() {
   $('public-embed-label').textContent = snippet.label;
   $('public-embed-input').value = snippet.code;
   $('public-viewer-input').value = asset.embed_url || '';
-  $('public-unpublish-btn').dataset.assetId = asset.id;
+  if (unpubBtn) unpubBtn.dataset.assetId = asset.id;
 }
 
 async function publishPublicAsset() {
@@ -1474,9 +1480,10 @@ async function unpublishPublicAsset(assetId, triggerBtn = null) {
     playSound('delete');
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
-    if (triggerBtn) {
+  } finally {
+    if (triggerBtn && document.contains(triggerBtn)) {
       triggerBtn.disabled = false;
-      triggerBtn.textContent = prevText;
+      triggerBtn.textContent = prevText || 'unpublish';
     }
   }
 }
