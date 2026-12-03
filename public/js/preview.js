@@ -3,7 +3,7 @@ import {
   escapeHtml, escapeRegex, formatSize, displayName, baseDisplayName,
   getFileExtension, isEncryptedKey, isPinned, isPublicAsset, debounce,
   playSound, showToast, showConfirm, trapFocus, copyTextToClipboard, loadScript,
-  openAnimatedModal, closeAnimatedModal, isModalOpen, triggerCipherSweep,
+  openAnimatedModal, closeAnimatedModal, isModalOpen, triggerFrostedReveal,
 } from './api.js';
 import { encryptBuffer, decryptWithSession, guessMimeFromName } from './crypto.js';
 
@@ -983,8 +983,8 @@ export async function previewFile(key, slideDir = 0) {
       pState.activePassphrase = unlocked.passphrase;
       badge.textContent = '🔓 unlocked';
       $('preview-title').textContent = realName;
-      triggerCipherSweep();
       await renderDecryptedBuffer(unlocked.plainBuf, realName, reqId);
+      triggerFrostedReveal(body);
       playSound('success');
       return;
     }

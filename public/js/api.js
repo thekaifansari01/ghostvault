@@ -402,8 +402,8 @@ export function loadScript(url) {
 const modalCloseTimers = new WeakMap();
 const scrambleFrames = new WeakMap();
 const countFrames = new WeakMap();
-let cipherSweepTimer = null;
-let spectralPulseTimer = null;
+const revealTimers = new WeakMap();
+let dockGlowTimer = null;
 
 export function isModalOpen(modal) {
   return Boolean(modal && !modal.classList.contains('hidden') && !modal.classList.contains('closing'));
@@ -511,30 +511,31 @@ export function scrambleText(el, targetText, duration = 260) {
   scrambleFrames.set(el, requestAnimationFrame(tick));
 }
 
-export function triggerCipherSweep() {
-  const el = $('cipher-veil');
+export function triggerFrostedReveal(el) {
   if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  if (cipherSweepTimer) clearTimeout(cipherSweepTimer);
-  el.classList.remove('active');
+  const prev = revealTimers.get(el);
+  if (prev) clearTimeout(prev);
+  el.classList.remove('frosted-reveal');
   void el.offsetWidth;
-  el.classList.add('active');
-  cipherSweepTimer = setTimeout(() => {
-    el.classList.remove('active');
-    cipherSweepTimer = null;
+  el.classList.add('frosted-reveal');
+  const timer = setTimeout(() => {
+    el.classList.remove('frosted-reveal');
+    revealTimers.delete(el);
   }, 480);
+  revealTimers.set(el, timer);
 }
 
-export function triggerSpectralPulse() {
-  const el = $('spectral-pulse');
-  if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  if (spectralPulseTimer) clearTimeout(spectralPulseTimer);
-  el.classList.remove('active');
-  void el.offsetWidth;
-  el.classList.add('active');
-  spectralPulseTimer = setTimeout(() => {
-    el.classList.remove('active');
-    spectralPulseTimer = null;
-  }, 780);
+export function triggerDockComplete() {
+  const dock = $('upload-queue');
+  if (!dock || dock.classList.contains('hidden') || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (dockGlowTimer) clearTimeout(dockGlowTimer);
+  dock.classList.remove('dock-complete-glow');
+  void dock.offsetWidth;
+  dock.classList.add('dock-complete-glow');
+  dockGlowTimer = setTimeout(() => {
+    dock.classList.remove('dock-complete-glow');
+    dockGlowTimer = null;
+  }, 950);
 }
 
 export function animateStatNumber(el, targetValue) {

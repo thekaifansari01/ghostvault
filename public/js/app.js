@@ -9,7 +9,7 @@ import {
   registerLogoutHandler, registerActiveTransferCheck,
   setAuthSession, clearAuthSession, recordUserActivity, ensureFreshToken,
   openAnimatedModal, closeAnimatedModal, isModalOpen,
-  syncSlidingIndicator, scrambleText, triggerCipherSweep, animateStatNumber,
+  syncSlidingIndicator, scrambleText, animateStatNumber,
 } from './api.js';
 import {
   closeCryptoModal, registerSessionKeyListener,
@@ -376,6 +376,8 @@ function initLoginGhost() {
   }, { passive: true });
 }
 
+let shadesGlintTimer = null;
+
 function setUploadEncrypt(enabled, animate = false) {
   const val = Boolean(enabled);
   const cb = $('upload-encrypt-toggle');
@@ -388,9 +390,20 @@ function setUploadEncrypt(enabled, animate = false) {
   topbar?.classList.toggle('stealth-active', val);
   uploadZone?.classList.toggle('ghost-encrypted', val);
   globalDropOverlay?.classList.toggle('ghost-encrypted', val);
+  const appOpen = appView && !appView.classList.contains('hidden');
+  document.body.classList.toggle('stealth-cloak-on', val && appOpen);
   syncGhostCopy(animate);
   syncGhostVibeTag(null, animate);
-  if (animate) triggerCipherSweep();
+  if (animate && val && uploadZone && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (shadesGlintTimer) clearTimeout(shadesGlintTimer);
+    uploadZone.classList.remove('shades-glint');
+    void uploadZone.offsetWidth;
+    uploadZone.classList.add('shades-glint');
+    shadesGlintTimer = setTimeout(() => {
+      uploadZone.classList.remove('shades-glint');
+      shadesGlintTimer = null;
+    }, 620);
+  }
 }
 
 function isUploadEncryptEnabled() {
@@ -486,7 +499,7 @@ function initCardSpotlight() {
 
 function initMagneticButtons() {
   if (window.matchMedia('(hover: none)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  const selector = '.topbar .btn-icon-ghost, #login-btn, .fab, .view-toggle-btn, .preview-nav, .confirm-actions button';
+  const selector = '.topbar .btn-icon-ghost, .fab, .view-toggle-btn, .preview-nav';
   let activeBtn = null;
 
   const resetBtn = (btn) => {
@@ -801,6 +814,7 @@ function showApp() {
   stashSearch.value = '';
   stashSearchClear.classList.add('hidden');
   stashSearchWrap.classList.remove('has-query');
+  document.body.classList.toggle('stealth-cloak-on', isUploadEncryptEnabled());
   setGreeting();
   requestAnimationFrame(() => {
     syncSlidingIndicator($('filter-pills'), '.filter-pill.active');
@@ -830,6 +844,7 @@ function doLogout(message = '', instant = false) {
   else transitionView(switchToLogin);
 
   topbar?.classList.remove('scrolled');
+  document.body.classList.remove('stealth-cloak-on');
   resetLoginGhost();
   loginError.textContent = message || '';
   destroyTiltIn(filesList);
@@ -1437,7 +1452,6 @@ function renderStashItems(subfolders, files, query) {
   }).join('');
 
   filesList.innerHTML = folderHtml + fileHtml;
-  initTiltOn(filesList.querySelectorAll('.file-row'));
   setupGridThumbnails();
 }
 

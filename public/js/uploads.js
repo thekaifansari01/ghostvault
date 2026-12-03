@@ -3,7 +3,7 @@ import {
   escapeHtml, formatSize, getFileMeta, displayName, baseDisplayName,
   splitKeyPath, isEncryptedKey, encodeKeyPath, uid,
   playSound, triggerHaptic, showToast, showConfirm, trapFocus, loadScript, debounce,
-  openAnimatedModal, closeAnimatedModal, triggerSpectralPulse, triggerCipherSweep,
+  openAnimatedModal, closeAnimatedModal, triggerDockComplete,
 } from './api.js';
 import {
   encryptFile, obtainEncryptPassphrase, decryptWithSession, guessMimeFromName,
@@ -20,7 +20,7 @@ let signingBatch = false;
 let transferEpoch = 0;
 
 function fireConfetti() {
-  triggerSpectralPulse();
+  triggerDockComplete();
 }
 
 export function hasActiveTransfers() {
@@ -829,7 +829,7 @@ export async function toggleFileEncryption(key) {
     task.progress = 100;
     task.sizeLabel = formatSize(nextFile.size);
     renderTaskItem(task);
-    triggerCipherSweep();
+    triggerDockComplete();
     showToast(encrypted ? `${realName} decrypted in-place` : `${origName} encrypted in-place`, 'success');
     playSound('success');
     if (onFilesChangedCallback) onFilesChangedCallback();
