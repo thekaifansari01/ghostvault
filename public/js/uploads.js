@@ -3,6 +3,7 @@ import {
   escapeHtml, formatSize, getFileMeta, displayName, baseDisplayName,
   splitKeyPath, isEncryptedKey, encodeKeyPath, uid,
   playSound, triggerHaptic, showToast, showConfirm, trapFocus, loadScript, debounce,
+  openAnimatedModal, closeAnimatedModal, triggerSpectralPulse, triggerCipherSweep,
 } from './api.js';
 import {
   encryptFile, obtainEncryptPassphrase, decryptWithSession, guessMimeFromName,
@@ -19,17 +20,7 @@ let signingBatch = false;
 let transferEpoch = 0;
 
 function fireConfetti() {
-  if (!window.confetti) return;
-  try {
-    confetti({
-      particleCount: 70,
-      spread: 68,
-      origin: { y: 0.6 },
-      colors: state.theme === 'matcha'
-        ? ['#a3e635', '#22c55e', '#4ade80']
-        : ['#a855f7', '#ec4899', '#22d3ee'],
-    });
-  } catch (_) {}
+  triggerSpectralPulse();
 }
 
 export function hasActiveTransfers() {
@@ -402,9 +393,9 @@ function wireConflictModal() {
   modal.querySelector('[data-close-conflict]').addEventListener('click', () => reply('skip'));
 }
 
-export function closeConflictModal(result = null) {
+export function closeConflictModal(result = null, instant = false) {
   if (!conflictResolve) return;
-  $('conflict-modal').classList.add('hidden');
+  closeAnimatedModal($('conflict-modal'), { instant });
   if ($('conflict-apply-all')) $('conflict-apply-all').checked = false;
   if (conflictCleanup) conflictCleanup();
   conflictCleanup = null;
@@ -425,7 +416,7 @@ function promptConflict(filename, folder, showApplyAll) {
     $('conflict-message').textContent = `"${filename}" already exists in ${loc}. What would you like to do?`;
     $('conflict-all-wrap').classList.toggle('hidden', !showApplyAll);
     $('conflict-apply-all').checked = false;
-    modal.classList.remove('hidden');
+    openAnimatedModal(modal);
     conflictResolve = resolve;
     conflictCleanup = trapFocus(modal);
     setTimeout(() => $('conflict-replace').focus(), 60);
@@ -838,6 +829,7 @@ export async function toggleFileEncryption(key) {
     task.progress = 100;
     task.sizeLabel = formatSize(nextFile.size);
     renderTaskItem(task);
+    triggerCipherSweep();
     showToast(encrypted ? `${realName} decrypted in-place` : `${origName} encrypted in-place`, 'success');
     playSound('success');
     if (onFilesChangedCallback) onFilesChangedCallback();

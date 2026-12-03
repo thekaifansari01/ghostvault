@@ -399,6 +399,178 @@ export function loadScript(url) {
   return p;
 }
 
+const modalCloseTimers = new WeakMap();
+const scrambleFrames = new WeakMap();
+const countFrames = new WeakMap();
+let cipherSweepTimer = null;
+let spectralPulseTimer = null;
+
+export function isModalOpen(modal) {
+  return Boolean(modal && !modal.classList.contains('hidden') && !modal.classList.contains('closing'));
+}
+
+export function openAnimatedModal(modal) {
+  if (!modal) return;
+  const prev = modalCloseTimers.get(modal);
+  if (prev) {
+    clearTimeout(prev);
+    modalCloseTimers.delete(modal);
+  }
+  modal.classList.remove('closing', 'hidden');
+}
+
+export function closeAnimatedModal(modal, { instant = false, onClosed = null } = {}) {
+  if (!modal) {
+    if (onClosed) onClosed();
+    return;
+  }
+  const prev = modalCloseTimers.get(modal);
+  if (prev) {
+    clearTimeout(prev);
+    modalCloseTimers.delete(modal);
+  }
+  if (modal.classList.contains('hidden')) {
+    modal.classList.remove('closing');
+    if (onClosed) onClosed();
+    return;
+  }
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (instant || reduced) {
+    modal.classList.remove('closing');
+    modal.classList.add('hidden');
+    if (onClosed) onClosed();
+    return;
+  }
+  modal.classList.add('closing');
+  const timer = setTimeout(() => {
+    modalCloseTimers.delete(modal);
+    modal.classList.remove('closing');
+    modal.classList.add('hidden');
+    if (onClosed) onClosed();
+  }, 210);
+  modalCloseTimers.set(modal, timer);
+}
+
+export function syncSlidingIndicator(container, activeSelector) {
+  if (!container) return;
+  const active = container.querySelector(activeSelector);
+  let pill = container.querySelector(':scope > .sliding-indicator');
+  if (!active || active.classList.contains('hidden') || active.offsetWidth === 0) {
+    if (pill) pill.style.opacity = '0';
+    return;
+  }
+  if (!pill) {
+    pill = document.createElement('span');
+    pill.className = 'sliding-indicator';
+    pill.setAttribute('aria-hidden', 'true');
+    container.prepend(pill);
+  }
+  pill.style.width = `${active.offsetWidth}px`;
+  pill.style.height = `${active.offsetHeight}px`;
+  pill.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
+  pill.style.opacity = '1';
+}
+
+export function scrambleText(el, targetText, duration = 260) {
+  if (!el) return;
+  const prev = scrambleFrames.get(el);
+  if (prev) {
+    cancelAnimationFrame(prev);
+    scrambleFrames.delete(el);
+  }
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced || !targetText) {
+    el.textContent = targetText;
+    return;
+  }
+  const glyphs = '01ABCDEFXZ#@*';
+  const start = performance.now();
+  const len = targetText.length;
+
+  const tick = (now) => {
+    const progress = Math.min(1, (now - start) / duration);
+    const revealed = Math.floor(progress * len);
+    let out = '';
+    for (let i = 0; i < len; i++) {
+      const ch = targetText[i];
+      if (i < revealed || ch === ' ' || ch === '·' || ch === '—') {
+        out += ch;
+      } else {
+        out += glyphs[(i * 7 + Math.floor(now / 32)) % glyphs.length];
+      }
+    }
+    el.textContent = out;
+    if (progress < 1) {
+      scrambleFrames.set(el, requestAnimationFrame(tick));
+    } else {
+      scrambleFrames.delete(el);
+      el.textContent = targetText;
+    }
+  };
+
+  scrambleFrames.set(el, requestAnimationFrame(tick));
+}
+
+export function triggerCipherSweep() {
+  const el = $('cipher-veil');
+  if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (cipherSweepTimer) clearTimeout(cipherSweepTimer);
+  el.classList.remove('active');
+  void el.offsetWidth;
+  el.classList.add('active');
+  cipherSweepTimer = setTimeout(() => {
+    el.classList.remove('active');
+    cipherSweepTimer = null;
+  }, 480);
+}
+
+export function triggerSpectralPulse() {
+  const el = $('spectral-pulse');
+  if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (spectralPulseTimer) clearTimeout(spectralPulseTimer);
+  el.classList.remove('active');
+  void el.offsetWidth;
+  el.classList.add('active');
+  spectralPulseTimer = setTimeout(() => {
+    el.classList.remove('active');
+    spectralPulseTimer = null;
+  }, 780);
+}
+
+export function animateStatNumber(el, targetValue) {
+  if (!el) return;
+  const prev = countFrames.get(el);
+  if (prev) {
+    cancelAnimationFrame(prev);
+    countFrames.delete(el);
+  }
+  const target = Number(targetValue);
+  const current = parseInt(el.textContent, 10);
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!Number.isFinite(target) || !Number.isFinite(current) || current === target || reduced) {
+    el.textContent = String(targetValue);
+    return;
+  }
+  const start = performance.now();
+  const duration = 380;
+  el.classList.add('bump');
+
+  const tick = (now) => {
+    const t = Math.min(1, (now - start) / duration);
+    const eased = 1 - Math.pow(1 - t, 3);
+    el.textContent = String(Math.round(current + (target - current) * eased));
+    if (t < 1) {
+      countFrames.set(el, requestAnimationFrame(tick));
+    } else {
+      countFrames.delete(el);
+      el.textContent = String(target);
+      setTimeout(() => el.classList.remove('bump'), 180);
+    }
+  };
+
+  countFrames.set(el, requestAnimationFrame(tick));
+}
+
 let confirmResolve = null;
 let confirmCleanup = null;
 
@@ -412,16 +584,16 @@ export function showConfirm({ title, message, okText = 'delete', icon = '🗑️
     okBtn.textContent = okText;
     $('confirm-icon').textContent = icon;
     okBtn.className = danger ? 'btn-danger cursor-magnetic' : 'btn-accent cursor-magnetic';
-    modal.classList.remove('hidden');
+    openAnimatedModal(modal);
     confirmResolve = resolve;
     confirmCleanup = trapFocus(modal);
     setTimeout(() => okBtn.focus(), 60);
   });
 }
 
-export function closeConfirm(result) {
+export function closeConfirm(result, instant = false) {
   if (!confirmResolve) return;
-  $('confirm-modal').classList.add('hidden');
+  closeAnimatedModal($('confirm-modal'), { instant });
   if (confirmCleanup) confirmCleanup();
   confirmCleanup = null;
   const r = confirmResolve;
@@ -443,7 +615,7 @@ export function showRename(currentName, title = 'rename file') {
     $('rename-title').textContent = title;
     $('rename-subtitle').textContent = `currently: ${currentName}`;
     input.value = currentName;
-    modal.classList.remove('hidden');
+    openAnimatedModal(modal);
     renameResolve = resolve;
     renameCleanup = trapFocus(modal);
 
@@ -456,9 +628,9 @@ export function showRename(currentName, title = 'rename file') {
   });
 }
 
-export function closeRename(result) {
+export function closeRename(result, instant = false) {
   if (!renameResolve) return;
-  $('rename-modal').classList.add('hidden');
+  closeAnimatedModal($('rename-modal'), { instant });
   if (renameCleanup) renameCleanup();
   renameCleanup = null;
   const r = renameResolve;

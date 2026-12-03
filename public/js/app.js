@@ -8,6 +8,8 @@ import {
   showConfirm, closeConfirm, showRename, closeRename,
   registerLogoutHandler, registerActiveTransferCheck,
   setAuthSession, clearAuthSession, recordUserActivity, ensureFreshToken,
+  openAnimatedModal, closeAnimatedModal, isModalOpen,
+  syncSlidingIndicator, scrambleText, triggerCipherSweep, animateStatNumber,
 } from './api.js';
 import {
   closeCryptoModal, registerSessionKeyListener,
@@ -87,6 +89,7 @@ let thumbObserver = null;
 let pendingThumbKeys = new Set();
 let thumbBatchTimer = null;
 let globalDragDepth = 0;
+let listRenderReason = 'init';
 let pendingSharedPayload = new URLSearchParams(window.location.search).get('shared') === '1';
 
 function setGreeting() {
@@ -168,31 +171,30 @@ function applyViewMode(mode) {
 
 function toggleViewMode() {
   applyViewMode(state.viewMode === 'grid' ? 'list' : 'grid');
+  listRenderReason = 'view-morph';
   playSound('pop');
   applyFilter();
 }
 
 let ghostGulpTimer = null;
 
-function syncGhostVibeTag(overrideText = null) {
+function syncGhostVibeTag(overrideText = null, animate = false) {
   const tagText = $('ghost-vibe-text');
   if (!tagText) return;
-  if (overrideText) {
-    tagText.textContent = overrideText;
-    return;
-  }
-  tagText.textContent = isUploadEncryptEnabled() ? 'stealth aes-256' : 'zero traces fr';
+  const nextText = overrideText || (isUploadEncryptEnabled() ? 'stealth aes-256' : 'zero traces fr');
+  if (animate) scrambleText(tagText, nextText, 240);
+  else tagText.textContent = nextText;
 }
 
-function syncGhostCopy() {
+function syncGhostCopy(animate = false) {
   const stealth = isUploadEncryptEnabled();
   const titleEl = $('upload-title');
   const subEl = $('upload-subtitle');
   const dropTitleEl = $('global-drop-title');
+  const nextTitle = stealth ? 'stealth mode on — eyes off' : "drop it here — i won't snitch";
   if (titleEl) {
-    titleEl.textContent = stealth
-      ? 'stealth mode on — eyes off'
-      : "drop it here — i won't snitch";
+    if (animate) scrambleText(titleEl, nextTitle, 280);
+    else titleEl.textContent = nextTitle;
   }
   if (subEl) {
     subEl.textContent = stealth
@@ -308,6 +310,7 @@ function resetLoginGhost() {
   if (ghost) {
     ghost.classList.remove('ghost-privacy', 'ghost-peek', 'ghost-spook', 'ghost-happy', 'ghost-locked');
   }
+  loginView?.querySelector('.login-card')?.classList.remove('vault-unlocking');
   setLoginGhostPupils(0, 0);
 }
 
@@ -373,7 +376,7 @@ function initLoginGhost() {
   }, { passive: true });
 }
 
-function setUploadEncrypt(enabled) {
+function setUploadEncrypt(enabled, animate = false) {
   const val = Boolean(enabled);
   const cb = $('upload-encrypt-toggle');
   const btn = $('btn-encrypt-toolbar');
@@ -385,8 +388,9 @@ function setUploadEncrypt(enabled) {
   topbar?.classList.toggle('stealth-active', val);
   uploadZone?.classList.toggle('ghost-encrypted', val);
   globalDropOverlay?.classList.toggle('ghost-encrypted', val);
-  syncGhostCopy();
-  syncGhostVibeTag();
+  syncGhostCopy(animate);
+  syncGhostVibeTag(null, animate);
+  if (animate) triggerCipherSweep();
 }
 
 function isUploadEncryptEnabled() {
@@ -478,6 +482,52 @@ function initCardSpotlight() {
     py = e.clientY;
     if (!rafId) rafId = requestAnimationFrame(paint);
   }, { passive: true });
+}
+
+function initMagneticButtons() {
+  if (window.matchMedia('(hover: none)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const selector = '.topbar .btn-icon-ghost, #login-btn, .fab, .view-toggle-btn, .preview-nav, .confirm-actions button';
+  let activeBtn = null;
+
+  const resetBtn = (btn) => {
+    if (!btn) return;
+    btn.style.setProperty('--mag-x', '0px');
+    btn.style.setProperty('--mag-y', '0px');
+  };
+
+  document.addEventListener('pointermove', (e) => {
+    const btn = e.target.closest?.(selector);
+    if (activeBtn && activeBtn !== btn) {
+      resetBtn(activeBtn);
+      activeBtn = null;
+    }
+    if (!btn || btn.disabled) return;
+    activeBtn = btn;
+    const rect = btn.getBoundingClientRect();
+    const dx = ((e.clientX - (rect.left + rect.width / 2)) / Math.max(1, rect.width / 2)) * 4;
+    const dy = ((e.clientY - (rect.top + rect.height / 2)) / Math.max(1, rect.height / 2)) * 4;
+    btn.style.setProperty('--mag-x', `${dx.toFixed(1)}px`);
+    btn.style.setProperty('--mag-y', `${dy.toFixed(1)}px`);
+  }, { passive: true });
+
+  const clearActive = () => {
+    if (!activeBtn) return;
+    resetBtn(activeBtn);
+    activeBtn = null;
+  };
+
+  document.addEventListener('pointerdown', clearActive, { passive: true });
+  document.addEventListener('mouseleave', clearActive);
+  window.addEventListener('blur', clearActive);
+}
+
+async function ghostVanishRows(keys) {
+  if (!Array.isArray(keys) || !keys.length) return;
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const rows = keys.map((k) => findRowByKey(k)).filter(Boolean);
+  if (!rows.length) return;
+  rows.forEach((row) => row.classList.add('ghost-vanish'));
+  await new Promise((r) => setTimeout(r, 240));
 }
 
 function destroyTiltIn(container) {
@@ -591,21 +641,21 @@ function transitionView(callback) {
   document.startViewTransition(() => callback());
 }
 
-function closeAllModals() {
+function closeAllModals(instant = false) {
   closePreview(true);
-  closeConfirm(false);
-  closeRename(null);
-  closeFolderChoice(null);
-  closeNewFolder(null);
-  closeMoveModal(null);
-  closeCryptoModal(null);
-  closeConflictModal({ action: 'skip', applyAll: false });
-  closeNoteModal();
-  closeShareModal();
-  closeStorageModal();
-  closeInfoModal();
-  closeFileSheet();
-  cpModal.classList.add('hidden');
+  closeConfirm(false, instant);
+  closeRename(null, instant);
+  closeFolderChoice(null, instant);
+  closeNewFolder(null, instant);
+  closeMoveModal(null, instant);
+  closeCryptoModal(null, instant);
+  closeConflictModal({ action: 'skip', applyAll: false }, instant);
+  closeNoteModal(instant);
+  closeShareModal(instant);
+  closeStorageModal(instant);
+  closeInfoModal(instant);
+  closeFileSheet(instant);
+  closeAnimatedModal(cpModal, { instant });
   cpInput.value = '';
   globalDragDepth = 0;
   globalDropOverlay?.classList.add('hidden');
@@ -728,9 +778,12 @@ function updateTopbarScroll() {
 }
 
 function showApp() {
+  loginView.querySelector('.login-card')?.classList.remove('vault-unlocking');
   transitionView(() => {
     loginView.classList.add('hidden');
-    appView.classList.remove('hidden');
+    appView.classList.remove('hidden', 'dashboard-enter');
+    void appView.offsetWidth;
+    appView.classList.add('dashboard-enter');
     updateTopbarScroll();
   });
   state.query = '';
@@ -741,6 +794,7 @@ function showApp() {
   state.kbIndex = -1;
   state.selectedKeys.clear();
   state.busyKeys.clear();
+  listRenderReason = 'init';
   updateFilterPillUI();
   updateTrashUI();
   updateBulkBar();
@@ -748,6 +802,9 @@ function showApp() {
   stashSearchClear.classList.add('hidden');
   stashSearchWrap.classList.remove('has-query');
   setGreeting();
+  requestAnimationFrame(() => {
+    syncSlidingIndicator($('filter-pills'), '.filter-pill.active');
+  });
   loadFiles().then(() => consumeSharedTargetPayload());
 }
 
@@ -756,7 +813,7 @@ function doLogout(message = '', instant = false) {
   clearCachedPassphrase();
   clearInternalDragKeys();
   abortAllTransfers();
-  closeAllModals();
+  closeAllModals(instant);
   state.thumbCache.clear();
   if (thumbObserver) {
     thumbObserver.disconnect();
@@ -867,9 +924,7 @@ async function loadFiles(showSkeleton = true) {
     const newCount = Number.isFinite(data.count) ? data.count : state.files.length;
     const newSize = formatSize(totalBytes);
     if (statCount.textContent !== String(newCount)) {
-      statCount.textContent = newCount;
-      statCount.classList.add('bump');
-      setTimeout(() => statCount.classList.remove('bump'), 500);
+      animateStatNumber(statCount, newCount);
     }
     if (statSize.textContent !== newSize) {
       statSize.textContent = newSize;
@@ -886,6 +941,7 @@ async function loadFiles(showSkeleton = true) {
     badge.classList.toggle('hidden', trashCount === 0);
 
     renderTagFilterRow();
+    listRenderReason = showSkeleton ? 'init' : 'instant';
     applyFilter();
     refreshPreviewPinState();
   } catch (err) {
@@ -905,9 +961,11 @@ async function loadFiles(showSkeleton = true) {
 }
 
 function updateFilterPillUI() {
-  $('filter-pills')?.querySelectorAll('.filter-pill').forEach((btn) => {
+  const pills = $('filter-pills');
+  pills?.querySelectorAll('.filter-pill').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.filter === state.filterType);
   });
+  syncSlidingIndicator(pills, '.filter-pill.active');
 }
 
 function updateTrashUI() {
@@ -1052,11 +1110,29 @@ function applyKbHighlight() {
 
 function applyFilter() {
   state.kbIndex = -1;
+  const reason = listRenderReason;
+  listRenderReason = 'instant';
+
+  filesList.classList.remove('no-row-anim', 'nav-forward', 'nav-back', 'view-morph');
+  if (reason === 'instant') {
+    filesList.classList.add('no-row-anim');
+  } else if (reason === 'nav-in') {
+    void filesList.offsetWidth;
+    filesList.classList.add('nav-forward', 'no-row-anim');
+  } else if (reason === 'nav-out') {
+    void filesList.offsetWidth;
+    filesList.classList.add('nav-back', 'no-row-anim');
+  } else if (reason === 'view-morph') {
+    void filesList.offsetWidth;
+    filesList.classList.add('view-morph', 'no-row-anim');
+  }
+
   renderBreadcrumbs(
     $('breadcrumb-bar'),
     state.currentFolder,
     state.trashMode,
     (folder) => {
+      listRenderReason = 'nav-out';
       state.currentFolder = folder;
       state.selectedKeys.clear();
       applyFilter();
@@ -1117,7 +1193,7 @@ function renderMiniGhost(mood = 'chill') {
       <path d="M 21 32 Q 26 36, 31 32" stroke="#f5f5fa" stroke-width="2.2" stroke-linecap="round"/>
       <path d="M 41 32 Q 46 36, 51 32" stroke="#f5f5fa" stroke-width="2.2" stroke-linecap="round"/>
       <circle cx="36" cy="42" r="2.6" fill="none" stroke="var(--cyan)" stroke-width="1.8"/>
-      <text x="54" y="18" fill="var(--cyan)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700">z</text>
+      <text x="54" y="18" fill="var(--cyan)" font-family="Geist Mono, monospace" font-size="11" font-weight="700">z</text>
     `;
   }
   return `
@@ -1421,6 +1497,7 @@ async function deleteFile(key) {
     playSound('success');
     if (getCurrentPreviewKey() === key) closePreview(true);
     if (infoKey === key) closeInfoModal();
+    await ghostVanishRows([key]);
     await loadFiles(false);
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
@@ -1560,6 +1637,7 @@ async function deleteFolderAction(folderPath) {
     });
     showToast(`folder "${name}" moved to trash`, 'success');
     playSound('success');
+    await ghostVanishRows([folderPath]);
     await loadFiles(false);
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
@@ -1620,6 +1698,7 @@ async function permanentDeleteTrashAction(trashKeys, emptyAll = false) {
     else trashKeys.forEach((k) => state.selectedKeys.delete(k));
     showToast(emptyAll ? 'trash emptied' : 'permanently deleted', 'success');
     playSound('success');
+    await ghostVanishRows(emptyAll ? state.trash.map((t) => t.trash_key) : trashKeys);
     await loadFiles(false);
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
@@ -1652,7 +1731,7 @@ function openNoteModal(prefill = {}) {
   $('note-filename').value = prefill.filename || '';
   $('note-content').value = prefill.content || '';
   $('note-encrypt').checked = isUploadEncryptEnabled();
-  modal.classList.remove('hidden');
+  openAnimatedModal(modal);
   noteCleanup = trapFocus(modal);
   setTimeout(() => {
     if (prefill.content) $('note-filename').select();
@@ -1660,10 +1739,10 @@ function openNoteModal(prefill = {}) {
   }, 60);
 }
 
-function closeNoteModal() {
+function closeNoteModal(instant = false) {
   const modal = $('note-modal');
-  if (modal.classList.contains('hidden')) return;
-  modal.classList.add('hidden');
+  if (!isModalOpen(modal)) return;
+  closeAnimatedModal(modal, { instant });
   if (noteCleanup) noteCleanup();
   noteCleanup = null;
   if (state.lastFocused && document.contains(state.lastFocused)) {
@@ -1835,6 +1914,11 @@ function switchShareTab(tab) {
 
   if (target === 'public') renderPublicEmbedPanel();
   if (target === 'active') renderActiveSharesList();
+
+  requestAnimationFrame(() => {
+    syncSlidingIndicator($('share-modal')?.querySelector('.modal-tabs'), '.modal-tab.active');
+    if (target === 'new') syncSlidingIndicator($('share-ttl-pills'), '.ttl-pill.active');
+  });
 }
 
 function renderActiveSharesList() {
@@ -1965,8 +2049,8 @@ function openShareModal(key = null, defaultTab = 'new') {
 
   updateSharesBadge();
   const initialTab = key ? defaultTab : 'active';
+  openAnimatedModal(modal);
   switchShareTab(initialTab);
-  modal.classList.remove('hidden');
   shareCleanup = trapFocus(modal);
   setTimeout(() => {
     if (initialTab === 'new' && key) $('share-generate-btn').focus();
@@ -1977,10 +2061,10 @@ function openShareModal(key = null, defaultTab = 'new') {
   }, 60);
 }
 
-function closeShareModal() {
+function closeShareModal(instant = false) {
   const modal = $('share-modal');
-  if (modal.classList.contains('hidden')) return;
-  modal.classList.add('hidden');
+  if (!isModalOpen(modal)) return;
+  closeAnimatedModal(modal, { instant });
   shareKey = null;
   if (shareCleanup) shareCleanup();
   shareCleanup = null;
@@ -2045,6 +2129,9 @@ function switchStorageTab(tab) {
   $('storage-tab-activity').classList.toggle('active', !isOverview);
   $('storage-panel-overview').classList.toggle('hidden', !isOverview);
   $('storage-panel-activity').classList.toggle('hidden', isOverview);
+  requestAnimationFrame(() => {
+    syncSlidingIndicator($('storage-modal')?.querySelector('.modal-tabs'), '.modal-tab.active');
+  });
 }
 
 function renderStorageModalContent() {
@@ -2087,7 +2174,7 @@ function renderStorageModalContent() {
     .sort((a, b) => b[1] - a[1]);
 
   $('storage-categories').innerHTML = catRows.length
-    ? catRows.map(([cat, bytes]) => {
+    ? catRows.map(([cat, bytes], idx) => {
       const share = activeBytes > 0 ? Math.max(2, Math.round((bytes / activeBytes) * 100)) : 0;
       return `
         <div class="storage-cat-row">
@@ -2095,7 +2182,7 @@ function renderStorageModalContent() {
             <span>${catLabels[cat] || cat}</span>
             <span>${formatSize(bytes)}</span>
           </div>
-          <div class="storage-cat-bar"><div class="storage-cat-fill" style="width:${share}%"></div></div>
+          <div class="storage-cat-bar"><div class="storage-cat-fill" style="width:${share}%;--bar-delay:${idx * 55}ms"></div></div>
         </div>`;
     }).join('')
     : '<p class="choice-filtered" style="margin:0;">no active files yet</p>';
@@ -2136,16 +2223,16 @@ function openStorageModal(tab = 'overview') {
   const modal = $('storage-modal');
   state.lastFocused = document.activeElement;
   renderStorageModalContent();
+  openAnimatedModal(modal);
   switchStorageTab(tab);
-  modal.classList.remove('hidden');
   storageCleanup = trapFocus(modal);
   setTimeout(() => $('storage-close').focus(), 60);
 }
 
-function closeStorageModal() {
+function closeStorageModal(instant = false) {
   const modal = $('storage-modal');
-  if (modal.classList.contains('hidden')) return;
-  modal.classList.add('hidden');
+  if (!isModalOpen(modal)) return;
+  closeAnimatedModal(modal, { instant });
   if (storageCleanup) storageCleanup();
   storageCleanup = null;
   if (state.lastFocused && document.contains(state.lastFocused)) {
@@ -2287,15 +2374,15 @@ function openInfoModal(key) {
   $('info-tag-input').value = '';
   renderInfoModalContent();
   loadInfoVersions(key);
-  modal.classList.remove('hidden');
+  openAnimatedModal(modal);
   infoCleanup = trapFocus(modal);
   setTimeout(() => $('info-close').focus(), 60);
 }
 
-function closeInfoModal() {
+function closeInfoModal(instant = false) {
   const modal = $('info-modal');
-  if (modal.classList.contains('hidden')) return;
-  modal.classList.add('hidden');
+  if (!isModalOpen(modal)) return;
+  closeAnimatedModal(modal, { instant });
   infoKey = null;
   if (infoCleanup) infoCleanup();
   infoCleanup = null;
@@ -2306,11 +2393,15 @@ function closeInfoModal() {
 
 let sheetCleanup = null;
 
-function closeFileSheet() {
+function closeFileSheet(instant = false) {
   const modal = $('file-sheet-modal');
-  if (!modal || modal.classList.contains('hidden')) return;
-  modal.classList.add('hidden');
-  $('file-sheet-actions').innerHTML = '';
+  if (!isModalOpen(modal)) return;
+  closeAnimatedModal(modal, {
+    instant,
+    onClosed: () => {
+      if (!isModalOpen(modal)) $('file-sheet-actions').innerHTML = '';
+    },
+  });
   if (sheetCleanup) sheetCleanup();
   sheetCleanup = null;
   if (state.lastFocused && document.contains(state.lastFocused)) {
@@ -2345,7 +2436,7 @@ function renderActionSheet({ icon, iconCls, title, subtitle, actions }) {
     });
   });
 
-  modal.classList.remove('hidden');
+  openAnimatedModal(modal);
   if (sheetCleanup) sheetCleanup();
   sheetCleanup = trapFocus(modal);
   setTimeout(() => $('file-sheet-close').focus(), 40);
@@ -2494,7 +2585,7 @@ const CP_COMMANDS = [
   { id: 'folder-up', icon: '🗂️', label: 'Upload Folder', hint: 'keep or flat', run: () => { toggleCommandPalette(); folderInput.click(); } },
   { id: 'new-folder', icon: '📂', label: 'New Folder', hint: 'create here', run: () => { toggleCommandPalette(); createNewFolderAction(); } },
   { id: 'new-note', icon: '📝', label: 'New Note / Snippet', hint: 'quick text', run: () => { toggleCommandPalette(); openNoteModal(); } },
-  { id: 'encrypt-toggle', icon: '🔒', label: 'Toggle Stealth Encryption', hint: 'AES-256', run: () => { setUploadEncrypt(!isUploadEncryptEnabled()); showToast(isUploadEncryptEnabled() ? 'stealth mode ON 🔒' : 'stealth mode OFF', 'info'); toggleCommandPalette(); } },
+  { id: 'encrypt-toggle', icon: '🔒', label: 'Toggle Stealth Encryption', hint: 'AES-256', run: () => { setUploadEncrypt(!isUploadEncryptEnabled(), true); showToast(isUploadEncryptEnabled() ? 'stealth mode ON 🔒' : 'stealth mode OFF', 'info'); toggleCommandPalette(); } },
   { id: 'storage', icon: '📊', label: 'Storage & Activity', hint: '10 GB quota', run: () => { toggleCommandPalette(); openStorageModal('overview'); } },
   { id: 'shares', icon: '🔗', label: 'Active Links & Embeds', hint: 'ghost links / public', run: () => { toggleCommandPalette(); openShareModal(null, 'active'); } },
   { id: 'grid', icon: '🔲', label: 'Toggle Grid / List View', hint: 'layout', run: () => { toggleCommandPalette(); toggleViewMode(); } },
@@ -2508,15 +2599,14 @@ const CP_COMMANDS = [
 ];
 
 function toggleCommandPalette() {
-  const isHidden = cpModal.classList.contains('hidden');
-  if (isHidden) {
-    cpModal.classList.remove('hidden');
+  if (!isModalOpen(cpModal)) {
+    openAnimatedModal(cpModal);
     state.cpActiveIndex = 0;
     setTimeout(() => cpInput.focus(), 50);
     renderCpResults('');
     playSound('pop');
   } else {
-    cpModal.classList.add('hidden');
+    closeAnimatedModal(cpModal);
     cpInput.value = '';
   }
 }
@@ -2656,6 +2746,7 @@ function renderCpResults(query) {
 function toggleTrashMode(forceValue = null) {
   state.trashMode = forceValue !== null ? Boolean(forceValue) : !state.trashMode;
   state.selectedKeys.clear();
+  listRenderReason = state.trashMode ? 'nav-in' : 'nav-out';
   updateTrashUI();
   applyFilter();
   playSound('pop');
@@ -2667,20 +2758,20 @@ function hasOsFiles(e) {
 }
 
 function isAnyModalOpen() {
-  return !cpModal.classList.contains('hidden')
+  return isModalOpen(cpModal)
     || isPreviewOpen()
-    || !$('confirm-modal').classList.contains('hidden')
-    || !$('rename-modal').classList.contains('hidden')
-    || !$('folder-choice-modal').classList.contains('hidden')
-    || !$('new-folder-modal').classList.contains('hidden')
-    || !$('note-modal').classList.contains('hidden')
-    || !$('share-modal').classList.contains('hidden')
-    || !$('move-modal').classList.contains('hidden')
-    || !$('crypto-modal').classList.contains('hidden')
-    || !$('storage-modal').classList.contains('hidden')
-    || !$('info-modal').classList.contains('hidden')
-    || !$('file-sheet-modal').classList.contains('hidden')
-    || !$('conflict-modal').classList.contains('hidden');
+    || isModalOpen($('confirm-modal'))
+    || isModalOpen($('rename-modal'))
+    || isModalOpen($('folder-choice-modal'))
+    || isModalOpen($('new-folder-modal'))
+    || isModalOpen($('note-modal'))
+    || isModalOpen($('share-modal'))
+    || isModalOpen($('move-modal'))
+    || isModalOpen($('crypto-modal'))
+    || isModalOpen($('storage-modal'))
+    || isModalOpen($('info-modal'))
+    || isModalOpen($('file-sheet-modal'))
+    || isModalOpen($('conflict-modal'));
 }
 
 registerLogoutHandler((msg) => doLogout(msg));
@@ -2935,7 +3026,11 @@ loginForm.addEventListener('submit', async (e) => {
     loginForm.reset();
     resetLoginGhost();
     $('login-ghost')?.classList.add('ghost-happy');
+    loginView.querySelector('.login-card')?.classList.add('vault-unlocking');
     playSound('success');
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      await new Promise((r) => setTimeout(r, 310));
+    }
     showApp();
   } catch (err) {
     loginError.textContent = err.message || 'Login failed';
@@ -3091,15 +3186,15 @@ $('btn-empty-trash').addEventListener('click', () => permanentDeleteTrashAction(
 $('view-toggle-btn').addEventListener('click', toggleViewMode);
 
 $('upload-encrypt-toggle').addEventListener('change', () => {
-  setUploadEncrypt(isUploadEncryptEnabled());
+  setUploadEncrypt(isUploadEncryptEnabled(), true);
+  playSound('pop');
 });
-initCustomCursor();
-  initCardSpotlight();
-  initLoginGhost();
-  initGhostZone();
-  setUploadEncrypt(isUploadEncryptEnabled());
-  initTiltOn(document.querySelectorAll('[data-tilt]'));
-  setGreeting();
+
+$('btn-encrypt-toolbar')?.addEventListener('click', () => {
+  setUploadEncrypt(!isUploadEncryptEnabled(), true);
+  playSound('pop');
+  showToast(isUploadEncryptEnabled() ? 'stealth mode ON 🔒' : 'stealth mode OFF', 'info');
+});
 
 $('note-close').addEventListener('click', closeNoteModal);
 $('note-cancel').addEventListener('click', closeNoteModal);
@@ -3152,7 +3247,9 @@ $('share-ttl-pills').addEventListener('click', (e) => {
   const pill = e.target.closest('.ttl-pill');
   if (!pill) return;
   shareTtl = Number(pill.dataset.ttl) || 3600;
-  $('share-ttl-pills').querySelectorAll('.ttl-pill').forEach((b) => b.classList.toggle('active', b === pill));
+  const wrap = $('share-ttl-pills');
+  wrap.querySelectorAll('.ttl-pill').forEach((b) => b.classList.toggle('active', b === pill));
+  syncSlidingIndicator(wrap, '.ttl-pill.active');
   playSound('pop');
 });
 
@@ -3248,6 +3345,7 @@ filesList.addEventListener('click', (e) => {
       else if (btn.classList.contains('more-btn')) openFolderSheet(folderPath);
       return;
     }
+    listRenderReason = 'nav-in';
     state.currentFolder = folderPath;
     state.selectedKeys.clear();
     playSound('pop');
@@ -3412,6 +3510,7 @@ bulkDelete.addEventListener('click', async () => {
     if (infoKey && keys.includes(infoKey)) closeInfoModal();
     showToast(`${keys.length} ${keys.length === 1 ? 'file' : 'files'} moved to trash`, 'success');
     playSound('success');
+    await ghostVanishRows(keys);
     await loadFiles(false);
   } catch (err) {
     if (err.message !== 'Unauthorized') showToast(err.message, 'error');
@@ -3637,19 +3736,19 @@ document.addEventListener('keydown', (e) => {
 
   if (!appVisible || isAnyModalOpen() || typing) {
     if (e.key === 'Escape') {
-      if (!$('crypto-modal').classList.contains('hidden')) closeCryptoModal(null);
-      else if (!$('conflict-modal').classList.contains('hidden')) closeConflictModal({ action: 'skip', applyAll: false });
-      else if (!$('file-sheet-modal').classList.contains('hidden')) closeFileSheet();
-      else if (!$('info-modal').classList.contains('hidden')) closeInfoModal();
-      else if (!$('storage-modal').classList.contains('hidden')) closeStorageModal();
-      else if (!$('confirm-modal').classList.contains('hidden')) closeConfirm(false);
-      else if (!$('rename-modal').classList.contains('hidden')) closeRename(null);
-      else if (!$('folder-choice-modal').classList.contains('hidden')) closeFolderChoice(null);
-      else if (!$('new-folder-modal').classList.contains('hidden')) closeNewFolder(null);
-      else if (!$('move-modal').classList.contains('hidden')) closeMoveModal(null);
-      else if (!$('note-modal').classList.contains('hidden')) closeNoteModal();
-      else if (!$('share-modal').classList.contains('hidden')) closeShareModal();
-      else if (!cpModal.classList.contains('hidden')) toggleCommandPalette();
+      if (isModalOpen($('crypto-modal'))) closeCryptoModal(null);
+      else if (isModalOpen($('conflict-modal'))) closeConflictModal({ action: 'skip', applyAll: false });
+      else if (isModalOpen($('file-sheet-modal'))) closeFileSheet();
+      else if (isModalOpen($('info-modal'))) closeInfoModal();
+      else if (isModalOpen($('storage-modal'))) closeStorageModal();
+      else if (isModalOpen($('confirm-modal'))) closeConfirm(false);
+      else if (isModalOpen($('rename-modal'))) closeRename(null);
+      else if (isModalOpen($('folder-choice-modal'))) closeFolderChoice(null);
+      else if (isModalOpen($('new-folder-modal'))) closeNewFolder(null);
+      else if (isModalOpen($('move-modal'))) closeMoveModal(null);
+      else if (isModalOpen($('note-modal'))) closeNoteModal();
+      else if (isModalOpen($('share-modal'))) closeShareModal();
+      else if (isModalOpen(cpModal)) toggleCommandPalette();
       else if (e.target.id === 'preview-find-input') closePreviewFind();
       else if (isPreviewFindOpen()) closePreviewFind();
       else if (isPreviewOpen()) closePreview();
@@ -3688,6 +3787,7 @@ document.addEventListener('keydown', (e) => {
     const folderPath = row.dataset.folderPath;
     const key = row.dataset.key;
     if (folderPath) {
+      listRenderReason = 'nav-in';
       state.currentFolder = folderPath;
       state.selectedKeys.clear();
       applyFilter();
@@ -3736,12 +3836,24 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
+const syncVisibleIndicators = debounce(() => {
+  syncSlidingIndicator($('filter-pills'), '.filter-pill.active');
+  if (isModalOpen($('share-modal'))) {
+    syncSlidingIndicator($('share-modal')?.querySelector('.modal-tabs'), '.modal-tab.active');
+    syncSlidingIndicator($('share-ttl-pills'), '.ttl-pill.active');
+  }
+  if (isModalOpen($('storage-modal'))) {
+    syncSlidingIndicator($('storage-modal')?.querySelector('.modal-tabs'), '.modal-tab.active');
+  }
+}, 80);
+
 window.addEventListener('resize', () => {
   const c = $('cursor');
   const f = $('cursor-follower');
   const hide = window.innerWidth <= 768;
   if (c) c.style.display = hide ? 'none' : '';
   if (f) f.style.display = hide ? 'none' : '';
+  syncVisibleIndicators();
 });
 
 function registerServiceWorker() {
@@ -3768,7 +3880,11 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   initCustomCursor();
+  initCardSpotlight();
+  initMagneticButtons();
+  initLoginGhost();
   initGhostZone();
+  setUploadEncrypt(isUploadEncryptEnabled(), false);
   initTiltOn(document.querySelectorAll('[data-tilt]'));
   setGreeting();
 

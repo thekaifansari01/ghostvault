@@ -1,4 +1,4 @@
-import { $, state, trapFocus, playSound, getFileExtension } from './api.js';
+import { $, state, trapFocus, playSound, getFileExtension, openAnimatedModal, closeAnimatedModal } from './api.js';
 
 const MAGIC = new TextEncoder().encode('GVENC1');
 const SALT_LEN = 16;
@@ -188,10 +188,10 @@ function wireCryptoModal() {
   });
 }
 
-export function closeCryptoModal(result = null) {
+export function closeCryptoModal(result = null, instant = false) {
   if (!cryptoResolve) return;
   const modal = $('crypto-modal');
-  modal.classList.add('hidden');
+  closeAnimatedModal(modal, { instant });
   $('crypto-pass-input').value = '';
   $('crypto-confirm-input').value = '';
   $('crypto-pass-input').type = 'password';
@@ -233,7 +233,7 @@ export function promptPassphrase({
     if (remWrap) remWrap.classList.toggle('hidden', !showRemember);
     const remCheck = $('crypto-remember-check');
     if (remCheck) remCheck.checked = hasCachedPassphrase();
-    modal.classList.remove('hidden');
+    openAnimatedModal(modal);
     cryptoResolve = resolve;
     cryptoCleanup = trapFocus(modal);
     setTimeout(() => $('crypto-pass-input').focus(), 60);

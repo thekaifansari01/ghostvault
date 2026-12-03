@@ -1,6 +1,7 @@
 import {
   $, state, escapeHtml, formatSize, splitKeyPath, displayName,
   getFileCategory, getFileTags, isPinned, trapFocus, playSound,
+  openAnimatedModal, closeAnimatedModal,
 } from './api.js';
 
 const JUNK_SEGMENTS = new Set([
@@ -147,9 +148,9 @@ function wireChoiceModal() {
   });
 }
 
-export function closeFolderChoice(result = null) {
+export function closeFolderChoice(result = null, instant = false) {
   if (!choiceResolve) return;
-  $('folder-choice-modal').classList.add('hidden');
+  closeAnimatedModal($('folder-choice-modal'), { instant });
   if (choiceCleanup) choiceCleanup();
   choiceCleanup = null;
   choiceEntries = [];
@@ -171,7 +172,7 @@ export function promptFolderChoice(entries) {
     if (keepRadio) keepRadio.checked = true;
     $('folder-skip-junk').checked = true;
     updateChoiceStats();
-    modal.classList.remove('hidden');
+    openAnimatedModal(modal);
     choiceResolve = resolve;
     choiceCleanup = trapFocus(modal);
     setTimeout(() => $('folder-choice-ok').focus(), 60);
@@ -208,9 +209,9 @@ function wireNewFolderModal() {
   });
 }
 
-export function closeNewFolder(result = null) {
+export function closeNewFolder(result = null, instant = false) {
   if (!newFolderResolve) return;
-  $('new-folder-modal').classList.add('hidden');
+  closeAnimatedModal($('new-folder-modal'), { instant });
   if (newFolderCleanup) newFolderCleanup();
   newFolderCleanup = null;
   const r = newFolderResolve;
@@ -229,7 +230,7 @@ export function promptNewFolder(parentFolder) {
     state.lastFocused = document.activeElement;
     $('new-folder-parent').textContent = parentFolder ? `inside: stash / ${parentFolder}` : 'inside: stash (root)';
     input.value = '';
-    modal.classList.remove('hidden');
+    openAnimatedModal(modal);
     newFolderResolve = resolve;
     newFolderCleanup = trapFocus(modal);
     setTimeout(() => input.focus(), 60);
@@ -250,9 +251,9 @@ function wireMoveModal() {
   $('move-ok').addEventListener('click', () => closeMoveModal(selectedMoveTarget));
 }
 
-export function closeMoveModal(result = null) {
+export function closeMoveModal(result = null, instant = false) {
   if (!moveResolve) return;
-  $('move-modal').classList.add('hidden');
+  closeAnimatedModal($('move-modal'), { instant });
   if (moveCleanup) moveCleanup();
   moveCleanup = null;
   const r = moveResolve;
@@ -291,7 +292,7 @@ export function promptMoveTarget(folders, currentFolder, count) {
       });
     });
 
-    modal.classList.remove('hidden');
+    openAnimatedModal(modal);
     moveResolve = resolve;
     moveCleanup = trapFocus(modal);
     setTimeout(() => $('move-ok').focus(), 60);

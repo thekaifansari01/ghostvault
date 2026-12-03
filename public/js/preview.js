@@ -3,6 +3,7 @@ import {
   escapeHtml, escapeRegex, formatSize, displayName, baseDisplayName,
   getFileExtension, isEncryptedKey, isPinned, isPublicAsset, debounce,
   playSound, showToast, showConfirm, trapFocus, copyTextToClipboard, loadScript,
+  openAnimatedModal, closeAnimatedModal, isModalOpen, triggerCipherSweep,
 } from './api.js';
 import { encryptBuffer, decryptWithSession, guessMimeFromName } from './crypto.js';
 
@@ -897,7 +898,7 @@ export function closePreviewFind(rerender = true) {
   }
 }
 
-export async function previewFile(key) {
+export async function previewFile(key, slideDir = 0) {
   if (pState.editing && pState.dirty) {
     const ok = await confirmDiscardIfDirty();
     if (!ok) return;
@@ -934,12 +935,18 @@ export async function previewFile(key) {
   resetPreviewHeader();
   updateNavButtons();
 
+  body.classList.remove('preview-slide-next', 'preview-slide-prev');
+  if (slideDir !== 0) {
+    void body.offsetWidth;
+    body.classList.add(slideDir > 0 ? 'preview-slide-next' : 'preview-slide-prev');
+  }
+
   body.innerHTML = `
     <div class="preview-loading">
       <div class="spinner-ring"></div>
       <span>loading…</span>
     </div>`;
-  modal.classList.remove('hidden');
+  openAnimatedModal(modal);
 
   if (pState.cleanupFocus) pState.cleanupFocus();
   pState.cleanupFocus = trapFocus(modal);
@@ -949,7 +956,7 @@ export async function previewFile(key) {
     const data = await api(`/preview?key=${encodeURIComponent(key)}`, {
       signal: controller.signal,
     });
-    if (reqId !== pState.requestId || modal.classList.contains('hidden')) return;
+    if (reqId !== pState.requestId || !isPreviewOpen()) return;
 
     if (data.type === 'encrypted') {
       const badge = $('preview-badge');
@@ -961,7 +968,7 @@ export async function previewFile(key) {
       const resp = await fetch(data.url, { signal: controller.signal });
       if (!resp.ok) throw new Error('Failed to fetch encrypted file');
       const encBuf = await resp.arrayBuffer();
-      if (reqId !== pState.requestId || modal.classList.contains('hidden')) return;
+      if (reqId !== pState.requestId || !isPreviewOpen()) return;
 
       const unlocked = await decryptWithSession(encBuf, realName, {
         title: 'unlock encrypted file',
@@ -976,6 +983,7 @@ export async function previewFile(key) {
       pState.activePassphrase = unlocked.passphrase;
       badge.textContent = '🔓 unlocked';
       $('preview-title').textContent = realName;
+      triggerCipherSweep();
       await renderDecryptedBuffer(unlocked.plainBuf, realName, reqId);
       playSound('success');
       return;
@@ -1061,12 +1069,12 @@ export async function navigatePreview(step) {
   if (idx === -1 || keys.length < 2) return;
   const nextIdx = (idx + step + keys.length) % keys.length;
   playSound('pop');
-  previewFile(keys[nextIdx]);
+  previewFile(keys[nextIdx], step);
 }
 
 export async function closePreview(force = false) {
   const modal = $('preview-modal');
-  if (modal.classList.contains('hidden')) return;
+  if (!isModalOpen(modal)) return;
   if (!force && pState.editing && pState.dirty) {
     const ok = await confirmDiscardIfDirty();
     if (!ok) return;
@@ -1085,12 +1093,16 @@ export async function closePreview(force = false) {
     contentEl.style.transform = '';
     contentEl.style.transition = '';
   }
-  modal.classList.add('hidden');
   const body = $('preview-body');
   body.querySelectorAll('video, audio').forEach((el) => {
     try { el.pause(); el.src = ''; } catch (_) {}
   });
-  body.innerHTML = '';
+  closeAnimatedModal(modal, {
+    instant: force,
+    onClosed: () => {
+      if (!isPreviewOpen()) body.innerHTML = '';
+    },
+  });
   revokeAllBlobUrls();
   pState.rawText = null;
   pState.key = null;
@@ -1114,7 +1126,7 @@ export async function closePreview(force = false) {
 }
 
 export function isPreviewOpen() {
-  return !$('preview-modal').classList.contains('hidden');
+  return isModalOpen($('preview-modal'));
 }
 
 export function isPreviewEditing() {
